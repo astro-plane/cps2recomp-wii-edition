@@ -181,10 +181,13 @@ void Video::DrawScroll(int which, int rasterLine, uint16_t *pens, uint8_t *prior
         const bool flipX = attr & 0x20, flipY = attr & 0x40;
         at += static_cast<uint32_t>(flipY ? size - 1 - line : line) * rowBytes;
         // (a tile of the extra set's: in its graphics)
-        const bool extra = m_extraGraphics && m_scrollFromExtra && m_scrollFromExtra[(base + index * 4) / 4];
+        const bool extra = m_extraGraphics && (m_cpsPlus ? (attr & 0x200) != 0 : m_scrollFromExtra && m_scrollFromExtra[(base + index * 4) / 4]);
         const uint8_t *graphics = extra ? m_extraGraphics : m_src.graphics;
         if (at + rowBytes > (extra ? m_extraGraphicsSize : m_src.graphicsSize)) {
             continue;
+        }
+        if (extra && m_extraTouch) {
+            m_extraTouch[at >> 14] = 1;
         }
         const uint16_t colour = static_cast<uint16_t>(((attr & 0x1F) + colourBase) * 16);
         uint8_t pixels[32];
@@ -267,6 +270,9 @@ void Video::DrawObjects(int rasterLine, uint16_t *pens, uint8_t *priority, const
                 const uint32_t at = (tile * 128 + static_cast<uint32_t>(flipY ? 15 - line : line) * 8);
                 if (at + 8 > graphicsSize) {
                     continue;
+                }
+                if (extra && m_extraTouch) {
+                    m_extraTouch[at >> 14] = 1; // (measuring: which 16 KB pages of the extra graphics a frame reads)
                 }
                 uint8_t pixels[16];
                 Unpack(&graphics[at], pixels);

@@ -22,11 +22,13 @@ namespace cps2recomp {
 
 class Video;
 struct Board;
+class PagedFile;
 
 namespace gx {
 
 constexpr int kW = 384, kH = 224;
 constexpr int kAtlas = 1024; // pixels each way
+constexpr uint32_t kExtraBase = 0x2000000; // CPS+: where the extra 32 MiB of graphics start (tile place + this)
 
 struct LineRegs {
     uint16_t base[3], sx[3], sy[3], videoControl, other, rowOffset, layerControl;
@@ -45,6 +47,8 @@ struct Frame {
     uint32_t palette[0xC00]; // 0x00BBGGRR
     bool cps1;
     const Board *board; // a CPS-1's graphics mapper
+    bool cpsPlus;        // CPS+: objects marked in objExt and scroll tiles with attribute bit 9 are drawn from the extra graphics
+    uint8_t objExt[0x400]; // (by object entry)
     int baseChanged; // lines whose map base differs from the first's (not drawn as such)
 };
 
@@ -55,6 +59,13 @@ public:
     TileCache();
     ~TileCache();
     void SetGraphics(const uint8_t *graphics, size_t size);
+    // Streamed stock graphics (the Wii's CPS+): tiles below kExtraBase are read through this, a page at a time, in place of SetGraphics's
+    void SetStock(PagedFile *stock) { m_stock = stock; }
+    // CPS+: graphics from `extraBase` on (Frame::cpsPlus: tiles at kExtraBase + their place) are read through this, a page at a time
+    void SetExtension(PagedFile *extra) { m_extra = extra; }
+    // Reads ahead the pages that tile entries of an object list (as video RAM has them: x, y, code, attributes) will want,
+    // for the entries marked in `marks` (by entry); the next frame's list is known as the game writes it
+    void Prefetch(const uint16_t *objects, const uint8_t *marks, int entries);
     void NewFrame();
     // The slot of the tile whose first row is at `at` in the ROM: -1 if it is not in the ROM or the atlas is full this
     // frame; `empty` is set when every pixel is transparent
@@ -78,7 +89,9 @@ public:
 
 private:
     const uint8_t *m_g = nullptr;
+    PagedFile *m_stock = nullptr;
     size_t m_size = 0;
+    PagedFile *m_extra = nullptr;
     uint8_t *m_atlas[3] = {};
     std::unordered_map<uint64_t, int> m_slots[3];
     std::vector<uint64_t> m_key[3];

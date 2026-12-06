@@ -94,7 +94,7 @@ Machine::Machine(const RomSet &roms)
     cpu.rom = roms.program.data();
     cpu.opcodes = roms.opcodes.data();
     cpu.romSize = static_cast<uint32_t>(roms.program.size());
-    if (SoundDriver::Knows(roms.soundProgram)) {
+    if (!roms.plus && SoundDriver::Knows(roms.soundProgram)) { // (CPS+'s sound program is not the one the driver stands in for)
         soundDriver = std::make_unique<SoundDriver>(roms.soundProgram, soundRam, [this](uint8_t reg, uint16_t data, uint32_t gap) {
             if (soundSide == SoundSide::Check) {
                 m_driverWrites.push_back({reg, data, 0, gap});
@@ -108,6 +108,14 @@ Machine::Machine(const RomSet &roms)
     }
     if (getenv("CPS2RECOMP_SOUND_GAPS")) {
         m_gapStats = std::make_unique<std::map<uint16_t, GapStat>>();
+    }
+    if (roms.plus) {
+        // CPS+: the program windows and the extra graphics, chosen by the board's own bits (see cpsPlus)
+        cpsPlus = true;
+        video.SetCpsPlus(true);
+        SetExtraProgram(roms.plus.get(), 0xA00000);
+        SetWindowF(roms.windowF.data(), static_cast<uint32_t>(roms.windowF.size()));
+        qsound.SetExtension(roms.plusSamplesFile.get());
     }
     Reset();
 }
@@ -522,7 +530,10 @@ uint16_t Machine::Fetch16(uint32_t address) {
         return Word(&m_roms.opcodes[address]);
     }
     if (InExtra(address)) {
-        return Word(&m_extra->opcodes[address - m_extraBase]);
+        return Word(&(m_extra->opcodes.empty() ? m_extra->program : m_extra->opcodes)[address - m_extraBase]);
+    }
+    if (InWinF(address)) {
+        return Word(&m_winF[address - 0x500000]);
     }
     return Read16(address); // (code in RAM is not enciphered)
 }
@@ -600,6 +611,9 @@ uint16_t Machine::Read16(uint32_t address) {
         ReadExtra();
         return Word(&m_extra->program[address - m_extraBase]);
     }
+    if (InWinF(address)) {
+        return Word(&m_winF[address - 0x500000]);
+    }
     return ReadRegister(address);
 }
 
@@ -616,6 +630,9 @@ uint8_t Machine::Read8(uint32_t address) {
     if (InExtra(address)) {
         ReadExtra();
         return m_extra->program[address - m_extraBase];
+    }
+    if (InWinF(address)) {
+        return m_winF[address - 0x500000];
     }
     const uint16_t word = ReadRegister(address & ~1u);
     return static_cast<uint8_t>((address & 1) ? word : word >> 8);
@@ -755,7 +772,7 @@ void Machine::WriteRegister(uint32_t address, uint16_t value, uint16_t mask) {
         combineBytes(&extraRam[address - 0x660000]);
         return;
     }
-    if (address >= 0x700000 && address < 0x702000) {
+    if (address >= 0x700000 && address < (cpsPlus ? 0x708000u : 0x702000u)) {
         combineBytes(&objectRam[m_objectBank * 0x2000 + (address & 0x1FFE)]);
         ObjectWritten(m_objectBank, address);
         return;
@@ -986,6 +1003,9 @@ uint8_t Machine::Read(uint16_t address) {
         return soundRam[address - 0xC000];
     }
     if (address == 0xD007) {
+        if (m_roms.soundProgram.size() > 0x48000) {
+            return static_cast<uint8_t>((qsound.Read() & 0x80) | 0x60 | m_soundBank);
+        }
         return qsound.Read();
     }
     if (address >= 0xF000) {
@@ -1017,7 +1037,13 @@ void Machine::Write(uint16_t address, uint8_t value) {
             }
         }
     } else if (address == 0xD003) {
-        m_soundBank = value & 0x0F;
+        if (m_roms.soundProgram.size() > 0x48000) {
+            // CPS+: a 512 KiB program has 30 banks (5 bits); 30 and 31 are not there and read as bank 0
+            const uint8_t selected = value & 0x1F;
+            m_soundBank = selected < 30 ? selected : 0;
+        } else {
+            m_soundBank = value & 0x0F;
+        }
     } else if (address >= 0xF000) {
         if (soundSide == SoundSide::Check) {
             // The sound program counts down what its interrupt counted up as it starts on each piece of work;

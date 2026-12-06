@@ -5679,7 +5679,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, "cannot write %s\n", p.opt.dumpProgram.c_str());
             return 1;
         }
-        fwrite(p.roms.opcodes.data(), 1, p.roms.opcodes.size(), f);
+        // (a CPS+ game: the plain program windows too, in a 16 MiB image where the 68000 sees them: A00000-FEFFFF and 500000-5FFFFF)
+        std::vector<uint8_t> opcodesImage = p.roms.opcodes, dataImage = p.roms.program;
+        if (p.roms.plus) {
+            for (std::vector<uint8_t> *image : {&opcodesImage, &dataImage}) {
+                image->resize(0x1000000, 0);
+                std::copy(p.roms.plus->program.begin(), p.roms.plus->program.end(), image->begin() + 0xA00000);
+                std::copy(p.roms.windowF.begin(), p.roms.windowF.end(), image->begin() + 0x500000);
+            }
+        }
+        fwrite(opcodesImage.data(), 1, opcodesImage.size(), f);
         fclose(f);
         // (and beside it the sound driver's program: the fixed part of its ROM)
         if (FILE *sound = fopen((p.opt.dumpProgram + ".z80").c_str(), "wb")) {
@@ -5695,7 +5704,7 @@ int main(int argc, char **argv) {
         }
         // (and the program as data: what the game's tables are read from)
         if (FILE *data = fopen((p.opt.dumpProgram + ".data").c_str(), "wb")) {
-            fwrite(p.roms.program.data(), 1, p.roms.program.size(), data);
+            fwrite(dataImage.data(), 1, dataImage.size(), data);
             fclose(data);
         }
         // (and the extra set's, if the game reads one: FILE.extra, FILE.extra.data)

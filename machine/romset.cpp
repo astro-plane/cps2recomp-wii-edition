@@ -242,6 +242,176 @@ namespace {
         set.encryptedEnd = (((~decoded[9] & 0x3FFu) << 14) | 0x3FFF) + 1;
         return true;
     }
+    // A file of the set to read a piece at a time: its stored zip entry (read from the archive as asked), or the loose file
+    bool OpenSource(const Places &places, const RomFile &file, PagedFile::Read &read, uint64_t &size, std::string &error) {
+        for (const recomp::Archive &zip : places.zips) {
+            for (const recomp::Archive::Entry &e : zip.entries) {
+                const size_t slash = e.name.find_last_of('/');
+                const std::string base = slash == std::string::npos ? e.name : e.name.substr(slash + 1);
+                if (file.crc && e.hasCrc ? e.crc == file.crc : base == file.name) {
+                    std::shared_ptr<recomp::ArchiveFile> in(zip.OpenFile(e).release());
+                    if (!in) {
+                        error = file.name + " cannot be read a piece at a time";
+                        return false;
+                    }
+                    size = in->size;
+                    read = [in](uint64_t at, uint8_t *out, size_t n) { return in->ReadAt(at, out, n); };
+                    return true;
+                }
+            }
+        }
+        if (!places.folder.empty()) {
+            const std::string path = places.folder + "/" + file.name;
+            std::shared_ptr<FILE> f(fopen(PathOf(path).c_str(), "rb"), [](FILE *p) { if (p) fclose(p); });
+            if (f) {
+                fseek(f.get(), 0, SEEK_END);
+                size = static_cast<uint64_t>(ftell(f.get()));
+                read = [f](uint64_t at, uint8_t *out, size_t n) {
+                    return fseek(f.get(), static_cast<long>(at), SEEK_SET) == 0 && fread(out, 1, n, f.get()) == n;
+                };
+                return true;
+            }
+        }
+        error = "missing file: " + file.name;
+        return false;
+    }
+
+    // The CPS+ extra graphics in the order the video wants them, in a file of their own (a bank at a time: the shuffle
+    // is within a bank of 2 MiB). Made once; written under another name and renamed, so that a file there is whole.
+    bool MakeGraphicsFile(const Places &places, const RomFile &file, const std::string &path, std::string &error) {
+        PagedFile::Read read;
+        uint64_t size = 0;
+        if (!OpenSource(places, file, read, size, error)) {
+            return false;
+        }
+        if (FILE *have = fopen(PathOf(path).c_str(), "rb")) {
+            fseek(have, 0, SEEK_END);
+            const uint64_t there = static_cast<uint64_t>(ftell(have));
+            fclose(have);
+            if (there == size) {
+                return true;
+            }
+        }
+        const std::string part = path + ".part";
+        FILE *out = fopen(PathOf(part).c_str(), "wb");
+        if (!out) {
+            error = "cannot write " + part;
+            return false;
+        }
+        const size_t bank = 0x200000;
+        std::vector<uint64_t> words(bank / 8);
+        for (uint64_t at = 0; at < size; at += bank) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(bank, size - at));
+            if (!read(at, reinterpret_cast<uint8_t *>(words.data()), n)) {
+                error = "cannot read " + file.name;
+                fclose(out);
+                return false;
+            }
+            if (n == bank) {
+                Unshuffle(words.data(), bank / 8);
+            }
+            if (fwrite(words.data(), 1, n, out) != n) {
+                error = "cannot write " + part + " (is the card full?)";
+                fclose(out);
+                return false;
+            }
+            Progress("making the graphics file");
+        }
+        if (fclose(out) != 0) {
+            error = "cannot write " + part;
+            return false;
+        }
+        remove(PathOf(path).c_str());
+        if (rename(PathOf(part).c_str(), PathOf(path).c_str()) != 0) {
+            error = "cannot rename " + part;
+            return false;
+        }
+        return true;
+    }
+} // namespace
+
+namespace {
+// The stock graphics (groups of four files, two bytes of each 64-bit word from each) in order, in a file of their own, a
+// bank (2 MiB: 512 KiB of each file) at a time. Made once, like MakeGraphicsFile.
+bool MakeStockGraphicsFile(const Places &places, const std::vector<RomFile> &files, const std::string &path, std::string &error) {
+    if (files.empty() || files.size() % 4) {
+        error = "CPS+ streaming wants the stock graphics in groups of four files";
+        return false;
+    }
+    struct Source {
+        PagedFile::Read read;
+        uint64_t size = 0;
+    };
+    std::vector<Source> source(files.size());
+    uint64_t total = 0;
+    for (size_t g = 0; g < files.size(); g += 4) {
+        for (size_t n = 0; n < 4; n++) {
+            if (!files[g + n].parts.empty()) {
+                error = "CPS+ streaming wants plain graphics files";
+                return false;
+            }
+            Source &src = source[g + n];
+            if (!OpenSource(places, files[g + n], src.read, src.size, error)) {
+                return false;
+            }
+            if (src.size != source[g].size || src.size % 0x80000) {
+                error = "graphics files of different sizes";
+                return false;
+            }
+        }
+        total += source[g].size * 4;
+    }
+    if (FILE *have = fopen(PathOf(path).c_str(), "rb")) {
+        fseek(have, 0, SEEK_END);
+        const uint64_t there = static_cast<uint64_t>(ftell(have));
+        fclose(have);
+        if (there == total) {
+            return true;
+        }
+    }
+    const std::string part = path + ".part";
+    FILE *out = fopen(PathOf(part).c_str(), "wb");
+    if (!out) {
+        error = "cannot write " + part;
+        return false;
+    }
+    const size_t bank = 0x200000, piece = bank / 4;
+    std::vector<uint64_t> words(bank / 8);
+    std::vector<uint8_t> in(piece);
+    uint8_t *bytes = reinterpret_cast<uint8_t *>(words.data());
+    for (size_t g = 0; g < files.size(); g += 4) {
+        for (uint64_t off = 0; off < source[g].size; off += piece) {
+            for (size_t n = 0; n < 4; n++) {
+                if (!source[g + n].read(off, in.data(), piece)) {
+                    error = "cannot read " + files[g + n].name;
+                    fclose(out);
+                    return false;
+                }
+                for (size_t i = 0; i + 1 < piece; i += 2) {
+                    bytes[i * 4 + n * 2] = in[i];
+                    bytes[i * 4 + n * 2 + 1] = in[i + 1];
+                }
+            }
+            Unshuffle(words.data(), bank / 8);
+            if (fwrite(words.data(), 1, bank, out) != bank) {
+                error = "cannot write " + part + " (is the card full?)";
+                fclose(out);
+                return false;
+            }
+            Progress("making the stock graphics file");
+        }
+    }
+    if (fclose(out) != 0) {
+        error = "cannot write " + part;
+        return false;
+    }
+    remove(PathOf(path).c_str());
+    if (rename(PathOf(part).c_str(), PathOf(path).c_str()) != 0) {
+        error = "cannot rename " + part;
+        return false;
+    }
+    return true;
+}
 } // namespace
 
 bool MakeGfxTable(const Board &board, GfxTable &table) {
@@ -371,6 +541,23 @@ RomList ParseRomList(const char *program, const char *graphics, const char *soun
     list.soundProgram = ParseFiles(soundProgram);
     list.samples = ParseFiles(samples);
     list.key = ParseFiles(key);
+    {
+        // (CPS+: the files the stock board does not have are named "plus/name")
+        auto take = [](std::vector<RomFile> &from, std::vector<RomFile> &to) {
+            for (auto it = from.begin(); it != from.end();) {
+                if (it->name.rfind("plus/", 0) == 0) {
+                    it->name.erase(0, 5);
+                    to.push_back(*it);
+                    it = from.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        };
+        take(list.program, list.plusProgram);
+        take(list.graphics, list.plusGraphics);
+        take(list.samples, list.plusSamples);
+    }
     // (others: "set | name | program | key", " || " between two)
     const std::string all = others ? others : "";
     for (size_t at = 0; at < all.size();) {
@@ -452,7 +639,9 @@ bool LoadRomSet(const std::string &path, const RomList &list, RomSet &set, std::
             return sum;
         };
         const size_t graphics = total(list.graphics), samples = total(list.samples), program = total(list.program);
-        if (graphics) {
+        // (CPS+ on the Wii: the graphics are streamed from a file of their own, nothing to hold)
+        const bool streamedGraphics = list.streamPlus && !list.plusGraphics.empty() && !getenv("CPS2_NO_STOCK_STREAM");
+        if (graphics && !streamedGraphics) {
             set.graphics.reserve(list.graphicsBase + graphics);
         }
         if (samples) {
@@ -571,7 +760,8 @@ bool LoadRomSet(const std::string &path, const RomList &list, RomSet &set, std::
     // each
     Progress("program done");
     set.graphics.assign(list.graphicsBase, 0);
-    for (size_t group = 0; group < list.graphics.size();) {
+    const bool streamStock = list.streamPlus && !list.plusGraphics.empty() && !getenv("CPS2_NO_STOCK_STREAM"); // (the env: for testing against the stock graphics held) // (CPS+ on the Wii: the stock graphics are read a page at a time too)
+    for (size_t group = 0; group < list.graphics.size() && !streamStock;) {
         if (!list.graphics[group].parts.empty()) {
             const std::vector<RomFile> &parts = list.graphics[group].parts;
             if (parts.size() != 8) {
@@ -643,7 +833,7 @@ bool LoadRomSet(const std::string &path, const RomList &list, RomSet &set, std::
         Progress("graphics group");
     }
     Progress("graphics read");
-    if (!list.board.cps1) { // (a CPS-2's graphics ROMs have their tiles in another order)
+    if (!list.board.cps1 && !streamStock) { // (a CPS-2's graphics ROMs have their tiles in another order)
         const size_t bank = 0x200000;
         std::vector<uint64_t> words(bank / 8);
         for (size_t at = 0; at + bank <= set.graphics.size(); at += bank) {
@@ -724,6 +914,107 @@ bool LoadRomSet(const std::string &path, const RomList &list, RomSet &set, std::
         }
     }
     Progress("samples done");
+    if (!list.plusProgram.empty()) {
+        // CPS+: the program windows (words low byte first on the chips, like the program), the extra graphics, the
+        // extra samples
+        set.plus = std::make_shared<RomSet>();
+        if (list.plusProgram.size() != 1 && list.plusProgram.size() != 2) {
+            error = "game.cfg: CPS+ program windows are one or two 4 MiB files";
+            return false;
+        }
+        // (A00000-DFFFFF: the first file; E00000-FEFFFF: the second's first 1F0000 bytes; 500000-5FFFFF: its 200000 on)
+        auto swapped = [](std::vector<uint8_t> &v) {
+            for (size_t i = 0; i + 1 < v.size(); i += 2) {
+                std::swap(v[i], v[i + 1]);
+            }
+        };
+        for (size_t n = 0; n < list.plusProgram.size(); n++) {
+            if (!ReadFile(folder, list.plusProgram[n], data, error)) {
+                return false;
+            }
+            if (data.size() != 0x400000) {
+                error = "game.cfg: CPS+ program windows are 4 MiB files";
+                return false;
+            }
+            swapped(data);
+            if (n == 0) { // (one file: A00000-DFFFFF only, as Cyberbots EX has)
+                set.plus->program.reserve(0x5F0000);
+                set.plus->program.assign(data.begin(), data.end());
+            } else {
+                set.plus->program.insert(set.plus->program.end(), data.begin(), data.begin() + 0x1F0000);
+                set.windowF.assign(data.begin() + 0x200000, data.begin() + 0x300000);
+            }
+        }
+        std::vector<uint8_t>().swap(data);
+        // (plain: its opcodes are its program's bytes; Machine reads the program for them, no second copy)
+        Progress("program windows done");
+        if (list.streamPlus) {
+            // Streamed: the graphics from a file kept beside the set (made the first time), the samples from the set's own file
+            if (list.sidecar.empty() || list.plusGraphics.empty() || list.plusSamples.size() != 1) {
+                error = "CPS+ streaming needs a place for its graphics file";
+                return false;
+            }
+            const std::string gfxPath = list.sidecar + ".gfxext";
+            if (!MakeGraphicsFile(folder, list.plusGraphics[0], gfxPath, error)) {
+                return false;
+            }
+            PagedFile::Read gfxRead, sndRead;
+            uint64_t gfxSize = 0, sndSize = 0;
+            {
+                std::shared_ptr<FILE> f(fopen(PathOf(gfxPath).c_str(), "rb"), [](FILE *p) { if (p) fclose(p); });
+                if (!f) {
+                    error = "cannot read " + gfxPath;
+                    return false;
+                }
+                fseek(f.get(), 0, SEEK_END);
+                gfxSize = static_cast<uint64_t>(ftell(f.get()));
+                gfxRead = [f](uint64_t at, uint8_t *out, size_t n) {
+                    return fseek(f.get(), static_cast<long>(at), SEEK_SET) == 0 && fread(out, 1, n, f.get()) == n;
+                };
+            }
+            if (!OpenSource(folder, list.plusSamples[0], sndRead, sndSize, error)) {
+                return false;
+            }
+            if (streamStock) {
+                const std::string basePath = list.sidecar + ".gfxbase";
+                if (!MakeStockGraphicsFile(folder, list.graphics, basePath, error)) {
+                    return false;
+                }
+                std::shared_ptr<FILE> f(fopen(PathOf(basePath).c_str(), "rb"), [](FILE *p) { if (p) fclose(p); });
+                if (!f) {
+                    error = "cannot read " + basePath;
+                    return false;
+                }
+                fseek(f.get(), 0, SEEK_END);
+                const uint64_t baseSize = static_cast<uint64_t>(ftell(f.get()));
+                PagedFile::Read baseRead = [f](uint64_t at, uint8_t *out, size_t n) {
+                    return fseek(f.get(), static_cast<long>(at), SEEK_SET) == 0 && fread(out, 1, n, f.get()) == n;
+                };
+                set.graphicsFile = std::make_shared<PagedFile>(baseRead, baseSize, list.gfxPageSize, list.stockPages);
+            }
+            set.plusGraphicsFile = std::make_shared<PagedFile>(gfxRead, gfxSize, list.gfxPageSize, list.gfxPages);
+            set.plusSamplesFile = std::make_shared<PagedFile>(sndRead, sndSize, list.sndPageSize, list.sndPages);
+            Progress("streaming files ready");
+        } else {
+            if (!list.plusGraphics.empty()) {
+                if (!ReadFile(folder, list.plusGraphics[0], set.plus->graphics, error)) {
+                    return false;
+                }
+                std::vector<uint64_t> words(0x200000 / 8);
+                for (size_t at = 0; at + 0x200000 <= set.plus->graphics.size(); at += 0x200000) {
+                    memcpy(words.data(), &set.plus->graphics[at], 0x200000);
+                    Unshuffle(words.data(), 0x200000 / 8);
+                    memcpy(&set.plus->graphics[at], words.data(), 0x200000);
+                }
+            }
+            for (const RomFile &file : list.plusSamples) {
+                if (!ReadFile(folder, file, data, error)) {
+                    return false;
+                }
+                set.samples.insert(set.samples.end(), data.begin(), data.end());
+            }
+        }
+    }
     return true;
 }
 

@@ -58,6 +58,13 @@ public:
     }
     // ... and which of the scroll screens' tiles are drawn from it: a byte for each four of video RAM (an entry of a
     // scroll screen's map), or none
+    // CPS+: a scroll tile's attribute bit 9 picks the extra graphics
+    void SetCpsPlus(bool on) { m_cpsPlus = on; }
+    bool CpsPlus() const { return m_cpsPlus; }
+    // CPS+: which of the latched object entries (by entry number) are drawn from the extra graphics
+    const uint8_t *ObjectsFromExtra() const { return m_objectsFromExtra; }
+    // For measuring: one byte per 16 KB of the extra graphics, set when a tile in it is drawn
+    void SetExtraTouch(uint8_t *touch) { m_extraTouch = touch; }
     void SetScrollFromExtra(const uint8_t *fromExtra) {
         m_scrollFromExtra = fromExtra;
     }
@@ -175,6 +182,8 @@ private:
     uint8_t m_objectsFromExtra[0x400] = {}; // ... and which are drawn from the extra graphics
     const uint8_t *m_extraGraphics = nullptr;
     const uint8_t *m_scrollFromExtra = nullptr;
+    bool m_cpsPlus = false;
+    uint8_t *m_extraTouch = nullptr;
     size_t m_extraGraphicsSize = 0;
     uint16_t m_priorityControl = 0;
     int m_lastObject = -4;

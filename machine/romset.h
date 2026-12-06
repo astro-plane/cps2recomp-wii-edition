@@ -6,6 +6,9 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+
+#include "pagedfile.h"
 #include <string>
 #include <vector>
 
@@ -99,6 +102,18 @@ struct RomSet {
     // (a CPS-1 with Kabuki: the sound program's first 0x8000 bytes as the Z80's opcode reads see them; soundProgram
     // has them as its other reads do. Empty: the program is not enciphered.)
     std::vector<uint8_t> soundOpcodes;
+
+    // CPS+ (Street Fighter Alpha 3 MAX's board: a CPS-2 with a 12 MiB program, 64 MiB of graphics and more samples;
+    // game.cfg names the extra files "plus/name:crc"). `plus`: what the stock board does not have, kept as a RomSet of
+    // its own: program = the CPU's A00000-FEFFFF (plain), opcodes the same, graphics the extra 32 MiB (unshuffled like
+    // the others); windowF = the CPU's 500000-5FFFFF (plain). Empty: not a CPS+ game.
+    std::shared_ptr<RomSet> plus;
+    std::vector<uint8_t> windowF;
+    // CPS+ streamed (RomList::streamPlus): the extra graphics and samples are read a page at a time as they are needed, not
+    // held (plus->graphics is empty, and the extra samples are not in `samples`)
+    std::shared_ptr<PagedFile> plusGraphicsFile, plusSamplesFile;
+    // Streamed too (RomList::streamPlus): the stock graphics, in order, from a file beside the set; `graphics` is then empty
+    std::shared_ptr<PagedFile> graphicsFile;
 };
 
 // One file of the set and its CRC32
@@ -116,6 +131,16 @@ struct RomFile {
 // The set's files by part, from game.cfg's lists ("name:crc name:crc ...")
 struct RomList {
     std::vector<RomFile> program, graphics, soundProgram, samples, key;
+    // CPS+ files ("plus/" in game.cfg's lists): the program windows' (a 4 MiB file for CPU A00000, then one for E and F), the
+    // 32 MiB of extra graphics, the extra samples (appended to the set's, as they are)
+    std::vector<RomFile> plusProgram, plusGraphics, plusSamples;
+    // Stream the CPS+ extras (the Wii: no room for them). `sidecar` is where the extra graphics are kept ready to read a
+    // page at a time, made the first time from the set (graphics are stored shuffled; the file has them in order):
+    // "<sidecar>.gfxext". The pages: sizes and counts (see machine/pagedfile.h)
+    bool streamPlus = false;
+    std::string sidecar;
+    size_t gfxPageSize = 16 * 1024, sndPageSize = 64 * 1024;
+    int gfxPages = 384, sndPages = 64, stockPages = 384; // (the stock graphics are streamed too, from "<sidecar>.gfxbase")
     // The set's name in ROM collections, and its parent set's (collections often keep the files a set
     // shares with its parent only in the parent's zip)
     std::string set, parent;

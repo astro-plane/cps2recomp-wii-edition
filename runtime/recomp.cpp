@@ -25,6 +25,17 @@ namespace {
         std::vector<NativeFn> fn;
         std::vector<uint8_t> covered;
         uint32_t limit = 0; // addresses below this are in the tables
+        // A program that reaches high (a CPS+ set's windows, up to FEFFFF) would need tens of MB for a slot per two bytes; those
+        // are held sparsely instead: the block starts in a hash table, the covered instructions as one bit each
+        bool sparse = false;
+        std::vector<uint32_t> keys; // (address / 2, or all ones: empty)
+        std::vector<NativeFn> vals;
+        std::vector<uint32_t> bits;
+        uint32_t mask = 0, shift = 0;
+        static constexpr uint32_t kEmpty = 0xFFFFFFFFu;
+        uint32_t Slot(uint32_t half) const {
+            return (half * 2654435761u) >> shift;
+        }
         Tables() {
             for (size_t n = 0; n < kNativeCode.rangeCount; n++) {
                 limit = std::max(limit, kNativeCode.ranges[n].end);
@@ -32,23 +43,71 @@ namespace {
             for (size_t n = 0; n < kNativeCode.entryCount; n++) {
                 limit = std::max(limit, kNativeCode.entries[n].address + 2);
             }
-            fn.assign(limit / 2 + 1, nullptr);
-            covered.assign(limit / 2 + 1, 0);
+            sparse = limit / 2 + 1 > (1u << 21);
+            if (!sparse) {
+                fn.assign(limit / 2 + 1, nullptr);
+                covered.assign(limit / 2 + 1, 0);
+                for (size_t n = 0; n < kNativeCode.entryCount; n++) {
+                    fn[kNativeCode.entries[n].address / 2] = kNativeCode.entries[n].fn;
+                }
+                for (size_t n = 0; n < kNativeCode.rangeCount; n++) {
+                    for (uint32_t at = kNativeCode.ranges[n].start; at < kNativeCode.ranges[n].end; at += 2) {
+                        covered[at / 2] = 1;
+                    }
+                }
+                return;
+            }
+            uint32_t size = 1024, bitsOf = 10;
+            while (size < kNativeCode.entryCount * 5 / 2) {
+                size *= 2;
+                bitsOf++;
+            }
+            mask = size - 1;
+            shift = 32 - bitsOf;
+            keys.assign(size, kEmpty);
+            vals.assign(size, nullptr);
+            bits.assign((limit / 2 + 32) / 32, 0);
             for (size_t n = 0; n < kNativeCode.entryCount; n++) {
-                fn[kNativeCode.entries[n].address / 2] = kNativeCode.entries[n].fn;
+                const uint32_t half = kNativeCode.entries[n].address / 2;
+                uint32_t at = Slot(half);
+                while (keys[at] != kEmpty && keys[at] != half) {
+                    at = (at + 1) & mask;
+                }
+                keys[at] = half;
+                vals[at] = kNativeCode.entries[n].fn;
             }
             for (size_t n = 0; n < kNativeCode.rangeCount; n++) {
                 for (uint32_t at = kNativeCode.ranges[n].start; at < kNativeCode.ranges[n].end; at += 2) {
-                    covered[at / 2] = 1;
+                    bits[(at / 2) >> 5] |= 1u << ((at / 2) & 31);
                 }
             }
         }
         NativeFn At(uint32_t pc) const {
-            return (pc < limit && !(pc & 1)) ? fn[pc / 2] : nullptr;
+            if (pc >= limit || (pc & 1)) {
+                return nullptr;
+            }
+            if (!sparse) {
+                return fn[pc / 2];
+            }
+            const uint32_t half = pc / 2;
+            for (uint32_t at = Slot(half);; at = (at + 1) & mask) {
+                if (keys[at] == half) {
+                    return vals[at];
+                }
+                if (keys[at] == kEmpty) {
+                    return nullptr;
+                }
+            }
         }
         // Inside a block, not at its start: time is not looked at here
         bool Inside(uint32_t pc) const {
-            return pc < limit && !(pc & 1) && covered[pc / 2] && !fn[pc / 2];
+            if (pc >= limit || (pc & 1)) {
+                return false;
+            }
+            if (!sparse) {
+                return covered[pc / 2] && !fn[pc / 2];
+            }
+            return ((bits[(pc / 2) >> 5] >> ((pc / 2) & 31)) & 1) && !At(pc);
         }
     };
     const Tables &GetTables() {

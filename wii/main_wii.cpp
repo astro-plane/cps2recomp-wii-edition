@@ -16,10 +16,11 @@
 #include "machine/machine.h"
 #include "video/gxscene.h"
 
-#define HOME "sd:/cps2"
 #include "bootdol.h"
 #include "astropad.h"
+#include "home.h"
 #include <new>
+#include <exception>
 size_t Mem2Used();
 size_t Mem2Peak();
 
@@ -48,10 +49,10 @@ static void Log(const char *fmt, ...) {
     }
     fwrite(line, 1, n, stdout);
     if (g_heldN) {
-        if (FILE *f = fopen(HOME "/cps2.log", "a")) { fwrite(g_held, 1, g_heldN, f); fclose(f); }
+        if (FILE *f = fopen(HP("/cps2.log"), "a")) { fwrite(g_held, 1, g_heldN, f); fclose(f); }
         g_heldN = 0;
     }
-    if (FILE *f = fopen(HOME "/cps2.log", "a")) { // opened for every write: libfat only records the size at close
+    if (FILE *f = fopen(HP("/cps2.log"), "a")) { // opened for every write: libfat only records the size at close
         fwrite(line, 1, n, f);
         fclose(f);
     }
@@ -66,7 +67,7 @@ static void WaitHome() {
         VIDEO_WaitVSync();
     }
     astropad::Stop();
-    BootDol("sd:/apps/cps2/boot.dol", [](u32 sz) -> void * { return ::operator new(sz, std::nothrow); });
+    BootDol(BootDolPath(), [](u32 sz) -> void * { return ::operator new(sz, std::nothrow); });
     exit(0);
 }
 // "video = 240p" (or 480i, 480p) in sd:/cps2/cps2.cfg; default 480i. 240p: 640x240 progressive, the 240-line mode.
@@ -81,7 +82,7 @@ struct CheatPoke { uint32_t addr; uint8_t value; };
 static CheatPoke g_pokes[16];
 static int g_npokes;
 static void ReadCheats() {
-    if (FILE *f = fopen(HOME "/" GAME_ROM_SET ".cheats", "r")) {
+    if (FILE *f = fopen(HP("/" GAME_ROM_SET ".cheats"), "r")) {
         unsigned i, a, v;
         while (g_npokes < 16 && fscanf(f, "%u %u %u", &i, &a, &v) == 3) g_pokes[g_npokes++] = {a, static_cast<uint8_t>(v)};
         fclose(f);
@@ -91,7 +92,7 @@ static void ReadCheats() {
 static int g_asgKind[4], g_asgIdx[4]; // sd:/cps2/players.cfg: who is player 1..4 (kind 1 GameCube pad, 2 Classic Controller, 0 nobody)
 static bool g_asg;
 static void ReadAssign() {
-    if (FILE *f = fopen(HOME "/players.cfg", "r")) {
+    if (FILE *f = fopen(HP("/players.cfg"), "r")) {
         char line[64];
         while (fgets(line, sizeof line, f)) {
             int n = 0, idx = 0;
@@ -100,7 +101,7 @@ static void ReadAssign() {
                 g_asg = true;
                 if (!strcmp(kind, "gc")) { g_asgKind[n - 1] = 1; g_asgIdx[n - 1] = idx; }
                 if (!strcmp(kind, "cl")) { g_asgKind[n - 1] = 2; g_asgIdx[n - 1] = idx; }
-                if (!strcmp(kind, "as")) { g_asgKind[n - 1] = 3; g_asgIdx[n - 1] = 0; }
+                if (!strcmp(kind, "as")) { g_asgKind[n - 1] = 3; g_asgIdx[n - 1] = idx > 0 && idx < astropad::kPads ? idx : 0; }
             }
         }
         fclose(f);
@@ -110,7 +111,7 @@ static int g_rot = 0; // sd:/cps2/<rom set>.rot: 0 normal, 1 rotated right (cloc
 static int g_want = 1; // 0 = 480i, 1 = 240p (default), 2 = 480p
 static void ReadCfg() {
     char line[200];
-    if (FILE *f = fopen(HOME "/cps2.cfg", "r")) {
+    if (FILE *f = fopen(HP("/cps2.cfg"), "r")) {
         while (fgets(line, sizeof line, f)) {
             if (line[0] != '#' && strstr(line, "frameskip") && strstr(line, "0")) g_frameskip = false;
             if (line[0] != '#' && strstr(line, "filter") && strstr(line, "sharp")) g_sharp = true;
@@ -128,7 +129,7 @@ static void ReadCfg() {
     }
 }
 static void ReadRot() {
-    if (FILE *f = fopen(HOME "/" GAME_ROM_SET ".rot", "r")) {
+    if (FILE *f = fopen(HP("/" GAME_ROM_SET ".rot"), "r")) {
         int v;
         if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 2) g_rot = v;
         fclose(f);
@@ -296,7 +297,7 @@ static bool g_wantDip;
 static bool LoadDip(uint8_t *dip) {
     unsigned a, b, c;
     bool ok = false;
-    if (FILE *f = fopen(HOME "/" GAME_ROM_SET ".dip", "r")) {
+    if (FILE *f = fopen(HP("/" GAME_ROM_SET ".dip"), "r")) {
         ok = fscanf(f, "%x %x %x", &a, &b, &c) == 3;
         fclose(f);
         if (ok) { dip[0] = a; dip[1] = b; dip[2] = c; }
@@ -304,7 +305,7 @@ static bool LoadDip(uint8_t *dip) {
     return ok;
 }
 static void SaveDip(const uint8_t *dip) {
-    if (FILE *f = fopen(HOME "/" GAME_ROM_SET ".dip", "w")) {
+    if (FILE *f = fopen(HP("/" GAME_ROM_SET ".dip"), "w")) {
         fprintf(f, "%02X %02X %02X\n", dip[0], dip[1], dip[2]);
         fclose(f);
     }
@@ -393,11 +394,11 @@ static uint16_t DecodeAstro(unsigned a) {
 }
 static void ReadInputs(cps2recomp::Machine &m) {
     if (astropad::Poll()) Log("astro pad: %s", astropad::g_status);
-    if (astropad::Bits() & astropad::kHome) g_quit = true;
+    if ((astropad::Bits(0) | astropad::Bits(1)) & astropad::kHome) g_quit = true;
     const u32 padsOn = PAD_ScanPads();
     WPAD_ScanPads();
     int n = 0;
-    if (astropad::g_found) m.players[n++] = DecodeAstro(astropad::Bits()); // (plugged in, so it is player 1 unless Controller Order says otherwise)
+    for (int a = 0; a < astropad::kPads; a++) if (astropad::Found(a)) m.players[n++] = DecodeAstro(astropad::Bits(a)); // (plugged in, so it is player 1 unless Controller Order says otherwise)
     for (int c = 0; c < 4; c++) {
         u32 type;
         if (WPAD_Probe(c, &type) != WPAD_ERR_NONE) continue;
@@ -420,7 +421,7 @@ static void ReadInputs(cps2recomp::Machine &m) {
                 u32 type;
                 if (WPAD_Probe(g_asgIdx[s], &type) == WPAD_ERR_NONE && type == WPAD_EXP_CLASSIC) v = Decode(0, WPAD_ButtonsHeld(g_asgIdx[s]));
             }
-            if (g_asgKind[s] == 3) v = DecodeAstro(astropad::Bits());
+            if (g_asgKind[s] == 3) v = DecodeAstro(astropad::Bits(g_asgIdx[s]));
             m.players[s] = v;
         }
     }
@@ -428,7 +429,7 @@ static void ReadInputs(cps2recomp::Machine &m) {
 
 // the board's settings memory (difficulty, lives and so on from the game's test menu): sd:/cps2/<rom set>.eep
 static void LoadEeprom(cps2recomp::Machine &m) {
-    if (FILE *f = fopen(HOME "/" GAME_ROM_SET ".eep", "rb")) {
+    if (FILE *f = fopen(HP("/" GAME_ROM_SET ".eep"), "rb")) {
         uint8_t b[128];
         if (fread(b, 1, 128, f) == 128) {
             for (int i = 0; i < 64; i++) m.eeprom.words[i] = static_cast<uint16_t>(b[i * 2] | (b[i * 2 + 1] << 8));
@@ -439,7 +440,7 @@ static void LoadEeprom(cps2recomp::Machine &m) {
     m.eeprom.changed = false;
 }
 static void SaveEeprom(cps2recomp::Machine &m) {
-    if (FILE *f = fopen(HOME "/" GAME_ROM_SET ".eep", "wb")) {
+    if (FILE *f = fopen(HP("/" GAME_ROM_SET ".eep"), "wb")) {
         uint8_t b[128];
         for (int i = 0; i < 64; i++) { b[i * 2] = m.eeprom.words[i] & 255; b[i * 2 + 1] = m.eeprom.words[i] >> 8; }
         fwrite(b, 1, 128, f);
@@ -452,7 +453,10 @@ static void SaveEeprom(cps2recomp::Machine &m) {
 using namespace cps2recomp;
 
 int main() {
-    fatInitDefault(); // the SD card first: the video mode comes from cps2.cfg
+    fatInitDefault();
+    InitHome(); // (the SD card first, else a USB stick)
+    { FILE *lf = fopen("usb:/cps2/launcher.log", "ab"); if (lf) { fprintf(lf, "game start: home=%s\n", g_home); fclose(lf); } }
+    // the video mode comes from cps2.cfg: the SD card first: the video mode comes from cps2.cfg
     ReadCfg();
     ReadRot();
     VideoStart();
@@ -460,7 +464,7 @@ int main() {
     WPAD_Init();
     SYS_SetPowerCallback(PowerCb);
     printf("cps2recomp for the Wii (step 2)\n\n");
-    mkdir(HOME, 0777);
+    mkdir(HP(""), 0777);
     Log("---- build %s %s ---- %s, MEM2 free %u KB, MEM1 arena %u KB", __DATE__, __TIME__, GAME_NAME, (unsigned)(((u32)SYS_GetArena2Hi() - (u32)SYS_GetArena2Lo()) >> 10),
         (unsigned)(((u32)SYS_GetArena1Hi() - (u32)SYS_GetArena1Lo()) >> 10));
 
@@ -490,10 +494,16 @@ int main() {
         if (sscanf(GAME_DIP, "%x %x %x", &a, &b, &c) == 3) { list.board.dip[0] = a; list.board.dip[1] = b; list.board.dip[2] = c; }
     }
 #endif
+    if (!list.plusProgram.empty()) {
+        // CPS+ (game.cfg's "plus/" files): the extra graphics and samples are too big for memory; read from the card a page at a time
+        // (the graphics are put in order in a file beside the set the first time, which takes a minute or so)
+        list.streamPlus = true;
+        list.sidecar = std::string(HP("/rom/")) + GAME_ROM_SET;
+    }
     RomSet roms;
     std::string error;
     u64 t0 = gettime();
-    std::string path = std::string(HOME "/rom/") + GAME_ROM_SET; // the folder, else the .zip (LoadRomSet wants a path that exists)
+    std::string path = std::string(HP("/rom/")) + GAME_ROM_SET; // the folder, else the .zip (LoadRomSet wants a path that exists)
     struct stat st;
     if (stat(path.c_str(), &st) != 0) path += ".zip";
     cps2recomp::g_romProgress = [](const char *what) { Log("load: %s (MEM2 used %u KB, peak %u KB)", what, (unsigned)(Mem2Used() >> 10), (unsigned)(Mem2Peak() >> 10)); };
@@ -507,7 +517,7 @@ int main() {
     }
     if (!loaded) {
         Log("ROM load failed from %s: %s", path.c_str(), error.c_str());
-        Log("Put the ROM set at sd:/cps2/rom/%s (a folder) or sd:/cps2/rom/%s.zip", GAME_ROM_SET, GAME_ROM_SET);
+        Log("Put the ROM set at %s/rom/%s (a folder) or %s/rom/%s.zip", g_home, GAME_ROM_SET, g_home, GAME_ROM_SET);
         WaitHome();
     }
     Log("ROMs loaded in %u ms: program %u KB, graphics %u KB, sound %u KB, samples %u KB", (unsigned)ticks_to_millisecs(gettime() - t0),
@@ -535,11 +545,11 @@ int main() {
     LoadEeprom(*machine);
     ReadCheats();
     ReadAssign();
-    astropad::Start();
+    if (IOS_GetVersion() == 58) astropad::Start();
     Log("astro pad: %s", astropad::g_status);
-    if (FILE *tf = fopen(HOME "/testmenu.flag", "r")) { // the launcher's "arcade menu": the board's test switch on for this run
+    if (FILE *tf = fopen(HP("/testmenu.flag"), "r")) { // the launcher's "arcade menu": the board's test switch on for this run
         fclose(tf);
-        remove(HOME "/testmenu.flag");
+        remove(HP("/testmenu.flag"));
         machine->testSwitch = true;
         Log("test switch on (arcade menu)");
     }
@@ -553,6 +563,8 @@ int main() {
         memset(g_frame, 0, sizeof(*g_frame));
         g_cache = new cps2recomp::gx::TileCache;
         g_cache->SetGraphics(roms.graphics.data(), roms.graphics.size());
+        if (roms.plusGraphicsFile) g_cache->SetExtension(roms.plusGraphicsFile.get());
+        if (roms.graphicsFile) g_cache->SetStock(roms.graphicsFile.get()); // (CPS+: the stock graphics streamed too)
         GxSceneInit(*g_cache);
         Machine *m = machine.get();
         machine->lineHook = [m](int row) {
@@ -571,6 +583,12 @@ int main() {
     u64 deadline = gettime() + period;
     bool lastDrawn = true;
     g_hold = true;
+    std::set_terminate([]() {
+        g_hold = false;
+        try { throw; } catch (const std::exception &e) { Log("uncaught exception: %s", e.what()); } catch (...) { Log("uncaught exception of an unknown kind"); }
+        Log("std::terminate called; MEM2 used %u KB, MEM1 heap %u KB", (unsigned)(Mem2Used() >> 10), (unsigned)(mallinfo().uordblks >> 10));
+        exit(1);
+    });
     while (!g_quit) {
         ReadInputs(*machine);
         // behind schedule: skip the drawing (the costly part) of this frame, never two in a row
@@ -582,6 +600,17 @@ int main() {
         for (int i = 0; i < g_npokes; i++) {
             const uint32_t at = (g_pokes[i].addr ^ g_cheatXor) & 0xFFFF;
             if (at < machine->ram.size()) machine->ram[at] = g_pokes[i].value;
+        }
+        if (g_gpu && g_cache && roms.plusGraphicsFile) {
+            // CPS+: the extra graphics the game has put in the object lists since the last latch are read ahead (what the next
+            // frame draws is known as the game writes it)
+            for (int bank = 0; bank < 2; bank++) {
+                const uint8_t *marks = machine->objectsFromExtra[bank];
+                static uint16_t objs[0x1000];
+                const uint8_t *ram = &machine->objectRam[bank * 0x2000];
+                for (int w = 0; w < 0x1000; w++) objs[w] = static_cast<uint16_t>((ram[w * 2] << 8) | ram[w * 2 + 1]);
+                g_cache->Prefetch(objs, marks, 0x400);
+            }
         }
         const u64 b = gettime();
         AudioPush(machine->audio.data(), static_cast<int>(machine->audio.size() / 2), QSound::kSampleRate);
@@ -610,6 +639,11 @@ int main() {
             Log("frame %u: RunFrame avg %u us (worst %u, %u over 16780); convert %u, gpu %u (per drawn frame), wait %u us; %u drawn, %u skipped; audio ring %u, dry %u of %u; %u quads/frame, %u tiles decoded, cache full %u", n,
                 (unsigned)(ticks_to_microsecs(sumRun) / 300), (unsigned)ticks_to_microsecs(worst), over, (unsigned)(drawn ? ticks_to_microsecs(g_tConv) / drawn : 0),
                 (unsigned)(drawn ? ticks_to_microsecs(g_tGx) / drawn : 0), (unsigned)(ticks_to_microsecs(g_tWait) / 300), drawn, skipped, AudioRing(), AudioDry(), AudioBlocks(), (unsigned)(g_quads / 300), g_cache ? (unsigned)g_cache->decoded : 0u, g_cache ? (unsigned)g_cache->full : 0u);
+            if (roms.plusGraphicsFile)
+                Log("CPS+ streaming: stock graphics pages hit %u miss %u failed %u; extra graphics pages hit %u miss %u failed %u; sample pages hit %u miss %u failed %u; MEM2 used %u KB",
+                    roms.graphicsFile ? (unsigned)roms.graphicsFile->hits : 0u, roms.graphicsFile ? (unsigned)roms.graphicsFile->misses : 0u, roms.graphicsFile ? (unsigned)roms.graphicsFile->failed : 0u,
+                    (unsigned)roms.plusGraphicsFile->hits, (unsigned)roms.plusGraphicsFile->misses, (unsigned)roms.plusGraphicsFile->failed,
+                    (unsigned)roms.plusSamplesFile->hits, (unsigned)roms.plusSamplesFile->misses, (unsigned)roms.plusSamplesFile->failed, (unsigned)(Mem2Used() >> 10));
             g_quads = 0;
             sumRun = worst = 0;
             over = drawn = skipped = 0;
@@ -620,7 +654,7 @@ int main() {
     Log("stopped after %u frames", n);
     { // back to the launcher; the Homebrew Channel only if it is not there
         astropad::Stop(); // (the pad is let go, or the launcher cannot open it again)
-        const char *err = BootDol("sd:/apps/cps2/boot.dol", [](u32 sz) -> void * { return ::operator new(sz, std::nothrow); });
+        const char *err = BootDol(BootDolPath(), [](u32 sz) -> void * { return ::operator new(sz, std::nothrow); });
         Log("could not return to the launcher: %s", err);
     }
     WaitHome();

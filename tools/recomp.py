@@ -61,9 +61,13 @@ def discover(mem, entries, limit, tables=True, stop=()):
     calls = set()
     work = []
     stop = set(stop) - set(entries)
+    # (blank 4 KB blocks, all 00 or all FF, are empty address space, not code: a guess that lands in one would be
+    # translated as a megabyte of "ori.b #0,d0"; the CPS+ image has several such holes)
+    blank = set(i for i in range(0, min(limit, len(mem)), 0x1000)
+                if mem.count(0, i, i + 0x1000) == 0x1000 or mem.count(255, i, i + 0x1000) == 0x1000)
 
     def start(addr):
-        if addr < limit and not addr & 1 and addr not in starts and addr not in stop:
+        if addr < limit and not addr & 1 and addr not in starts and addr not in stop and (addr >> 12 << 12) not in blank:
             starts.add(addr)
             work.append(addr)
 
@@ -74,6 +78,8 @@ def discover(mem, entries, limit, tables=True, stop=()):
         while work:
             addr = work.pop()
             while addr not in insns:  # (until it runs into code already decoded)
+                if (addr >> 12 << 12) in blank:
+                    break
                 insn = insns[addr] = m68k.decode(mem, addr)
                 nxt = addr + insn.length
                 if insn.flow in ("next", "cond", "dbcc"):

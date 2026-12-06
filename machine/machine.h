@@ -250,6 +250,18 @@ private:
     bool InExtra(uint32_t address) const {
         return m_extra && address >= m_extraBase && address - m_extraBase < m_extra->program.size();
     }
+public:
+    // CPS+ (Street Fighter Alpha 3 MAX): the extra graphics (SetExtraProgram's set) are selected by the board's own
+    // bits: an object entry written through the alias window (704000, 70C000) and a scroll tile's attribute bit 9.
+    // False: the extra set's tiles are guessed from its program having been read (SetExtraProgram's note)
+    bool cpsPlus = false;
+    // CPS+ (Street Fighter Alpha 3 MAX): window F, plaintext read-only program at 500000 (the board's registers are
+    // not there on a CPS-2); SetWindowF(nullptr, 0) turns it off
+    void SetWindowF(const uint8_t *data, uint32_t size) { m_winF = data; m_winFSize = size; }
+private:
+    const uint8_t *m_winF = nullptr;
+    uint32_t m_winFSize = 0;
+    bool InWinF(uint32_t a) const { return m_winF && a >= 0x500000 && a - 0x500000 < m_winFSize; }
     bool m_readExtra = false; // (the extra program read as data since the last object entry was written)
     bool m_readExtraEver = false;
     uint64_t m_readExtraAt = 0; // (... the 68000's cycle count then)
@@ -259,7 +271,7 @@ private:
         m_readExtraAt = cpu.cycles;
     }
     void VideoWritten(uint32_t address) {
-        if (!scrollFromExtra.empty() && (address & 2) == 0) { // (a map entry's tile word)
+        if (!cpsPlus && !scrollFromExtra.empty() && (address & 2) == 0) { // (a map entry's tile word)
             scrollFromExtra[(address - 0x900000) / 4] = m_readExtraEver && cpu.cycles - m_readExtraAt < kExtraReadNear;
         }
         if (nativeVideo.Active()) {
@@ -267,6 +279,10 @@ private:
         }
     }
     void ObjectWritten(int bank, uint32_t address) {
+        if (cpsPlus) {
+            objectsFromExtra[bank][(address & 0x1FFE) / 8] = (address & 0x4000) != 0;
+            return;
+        }
         if (m_extra && (address & 6) == 0) { // (an entry's first word)
             objectsFromExtra[bank][(address & 0x1FFE) / 8] = m_readExtra && cpu.cycles - m_readExtraAt < kExtraReadNear;
             m_readExtra = false;

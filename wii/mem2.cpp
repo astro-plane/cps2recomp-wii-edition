@@ -60,6 +60,7 @@ size_t Mem2Peak() { return g_peak; }
 void *operator new(size_t n) {
     void *p = n >= kBig ? Big(n) : nullptr;
     if (!p) p = malloc(n ? n : 1);
+    if (!p) p = Big(n ? n : 1); // (the MEM1 heap is full: the rest of MEM2 takes it; a big game's translated-code tables need more than MEM1 has left)
     if (!p) throw std::bad_alloc();
     return p;
 }

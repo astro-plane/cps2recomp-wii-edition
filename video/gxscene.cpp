@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Tommy McLeroy. Part of cps2recomp.
 #include "gxscene.h"
+#include "../machine/pagedfile.h"
 
 #include "video.h"
 
@@ -40,6 +41,8 @@ struct GxCapture {
         memcpy(f.palette, v.m_palette, sizeof(f.palette));
         f.baseChanged = 0;
         f.cps1 = v.m_src.board.cps1;
+        f.cpsPlus = v.m_cpsPlus;
+        memcpy(f.objExt, v.m_objectsFromExtra, sizeof(f.objExt));
         f.board = &v.m_src.board;
         const uint16_t *a = v.m_src.cpsA;
         for (int which = 0; which < 3; which++) {
@@ -120,6 +123,32 @@ void TileCache::SetGraphics(const uint8_t *graphics, size_t size) {
     }
 }
 
+void TileCache::Prefetch(const uint16_t *objects, const uint8_t *marks, int entries) {
+    if (!m_extra && !m_stock) {
+        return;
+    }
+    for (int e = 0; e < entries; e++) {
+        const uint16_t *o = &objects[e * 4];
+        if (o[1] >= 0x8000 || o[3] >= 0xFF00) {
+            break; // (the list ends at the first entry marked so, as Video's does)
+        }
+        PagedFile *pager = marks[e] ? m_extra : m_stock;
+        if (!pager) {
+            continue;
+        }
+        const uint32_t code = o[2] + ((static_cast<uint32_t>(o[1]) & 0x6000u) << 3);
+        const uint16_t attr = o[3];
+        const int across = ((attr >> 8) & 0x0F) + 1, down = ((attr >> 12) & 0x0F) + 1;
+        // (the entry's tiles: a block of up to 16 across wraps within its row of sixteen; the pages it spans)
+        for (int ty = 0; ty < down; ty++) {
+            for (int tx = 0; tx < across; tx++) {
+                const uint32_t tile = (code & ~0xFu) + ((code + tx) & 0xF) + 0x10 * ty;
+                pager->Prefetch(static_cast<uint64_t>(tile) * 128);
+            }
+        }
+    }
+}
+
 void TileCache::NewFrame() {
     m_frame++;
     for (auto &f : fresh) {
@@ -137,7 +166,16 @@ int TileCache::Get(UnitClass c, uint32_t at, bool &empty) {
         return slot;
     }
     const int size = Size(c), rowBytes = c == k32 ? 16 : 8, parts = size / 8;
-    if (!m_g || static_cast<size_t>(at) + static_cast<size_t>(size - 1) * rowBytes + parts * 4 > m_size) {
+    const size_t tileBytes = static_cast<size_t>(size - 1) * rowBytes + parts * 4;
+    const uint8_t *src = nullptr;
+    if (m_extra && at >= kExtraBase) {
+        src = m_extra->Get(at - kExtraBase, tileBytes); // (CPS+: read a page at a time)
+    } else if (m_stock && at < kExtraBase) {
+        src = m_stock->Get(at, tileBytes);
+    } else if (m_g && at < m_size && static_cast<size_t>(at) + tileBytes <= m_size) {
+        src = &m_g[at];
+    }
+    if (!src) {
         outside++;
         return -1;
     }
@@ -169,7 +207,7 @@ int TileCache::Get(UnitClass c, uint32_t at, bool &empty) {
     uint8_t *atlas = m_atlas[c];
     for (int r = 0; r < size; r++) {
         for (int part = 0; part < parts; part++) {
-            Unpack(&m_g[at + static_cast<size_t>(r) * rowBytes + part * 4], &px[part * 8]);
+            Unpack(&src[static_cast<size_t>(r) * rowBytes + part * 4], &px[part * 8]);
         }
         const int ay = oy + r;
         for (int x = 0; x < size; x += 2) {
@@ -505,6 +543,9 @@ void Build(const Frame &f, TileCache &cache, Scene &scene) {
                         case 1: at = 0x800000 + code * 128; break;
                         default: code &= 0x3FFF; at = 0x800000 + code * 512; break;
                         }
+                        if (f.cpsPlus && (attr & 0x200)) {
+                            at += kExtraBase; // (CPS+: attribute bit 9 picks the extra half of the graphics)
+                        }
                         e.Tile(cls, at, out, top, (attr & 0x20) != 0, (attr & 0x40) != 0, (attr & 0x1F) + 0x20 * (which + 1), k.prio, kScroll, line, end);
                     }
                 }
@@ -545,7 +586,7 @@ void Build(const Frame &f, TileCache &cache, Scene &scene) {
                     const int cy = flipY ? down - 1 - ty : ty;
                     tile = (!flipX && !flipY) ? (code & ~0xFu) + ((code + cx) & 0xF) + 0x10 * cy : code + cx + 0x10 * cy;
                 }
-                e.Tile(k16, tile * 128, sx, sy - Video::kFirstLine, flipX, flipY, line, level, level ? kColour : kClaim, 0, kH);
+                e.Tile(k16, tile * 128 + ((f.cpsPlus && f.objExt[i >> 2]) ? kExtraBase : 0), sx, sy - Video::kFirstLine, flipX, flipY, line, level, level ? kColour : kClaim, 0, kH);
             }
         }
     }

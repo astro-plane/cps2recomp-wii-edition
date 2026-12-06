@@ -117,7 +117,7 @@ void QSound::Step(int16_t out[2]) {
     for (int n = 0; n < 16; n++) {
         Voice &voice = m_voice[n];
         const uint32_t at = (static_cast<uint32_t>(voice.bank & 0x7FFF) << 16) | static_cast<uint16_t>(voice.addr);
-        const int16_t sample = static_cast<int16_t>((at < m_romSize ? m_rom[at] : 0) << 8);
+        const int16_t sample = static_cast<int16_t>((at < m_romSize ? m_rom[at] : m_ext ? m_ext->Byte(at - m_romSize) : 0) << 8);
         const int16_t output = static_cast<int16_t>((voice.volume * sample) >> 14);
         echoIn += (output * voice.echo) << 2;
         int32_t place = voice.rate + ((static_cast<int32_t>(voice.addr) << 12) | (voice.phase >> 4));

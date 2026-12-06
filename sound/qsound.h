@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "../machine/pagedfile.h"
+
 namespace cps2recomp {
 
 class Archive;
@@ -28,6 +30,10 @@ public:
         Reset();
     }
     void Reset();
+    // CPS+: the samples past the first `size` bytes are in a file read a page at a time
+    void SetExtension(PagedFile *file) {
+        m_ext = file;
+    }
     // The three write ports (data high, data low, register) and the read port (bit 7: ready)
     void Write(unsigned port, uint8_t value);
     uint8_t Read() const {
@@ -58,6 +64,7 @@ private:
     };
     const uint8_t *m_rom;
     size_t m_romSize;
+    PagedFile *m_ext = nullptr;
     Voice m_voice[16];
     uint16_t m_pan[16] = {};
     Echo m_echo;
