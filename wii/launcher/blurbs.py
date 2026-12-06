@@ -29,9 +29,14 @@ BLURBS = {
    "moves": [("Rotate Gems", "Punch buttons"), ("Fast Drop", "Down"), ("Crash Gem", "Match its colour")]},
 }
 
-for _n, _b in (("mshvsfu", "mshvsf"), ("sfz2alj", "sfz2al"), ("sfz3j", "sfa3"), ("ssf2te", "ssf2t")):
+for _n, _b in (("mshvsfu", "mshvsf"), ("sfz2alj", "sfz2al"), ("sfz3j", "sfa3"), ("sfa3max", "sfa3"), ("ssf2te", "ssf2t")):
     YEARS[_n] = YEARS[_b]
     if _b in BLURBS: BLURBS[_n] = BLURBS[_b]
+
+BLURBS["ffex"] = dict(BLURBS["ffight"], desc="Final Fight with the Sega CD opening and extended ending added as native arcade scenes, plus a hidden stage select.")
+
+BLURBS["cybotsex"] = dict(BLURBS.get("cybots", {}), desc="Cyberbots with a story mode, a new English dub and extra arcade content added to the CPS-2 fighter.")
+YEARS["cybotsex"] = YEARS.get("cybots", 1995)
 
 YEARS["mvscu"] = YEARS["mvsc"]
 if "mvsc" in BLURBS: BLURBS["mvscu"] = BLURBS["mvsc"]
