@@ -19,6 +19,7 @@
 #include "../sound/z80.h"
 #include "../video/video.h"
 #include "cps1_sound.h"
+#include "cdmusic.h"
 #include "eeprom.h"
 #include "m68k.h"
 #include "romset.h"
@@ -166,6 +167,9 @@ public:
     std::FILE *ramLog = nullptr; // (--ram-log) work RAM written at the start of every vertical blank
     // The game's music from the player's files (machine/soundtrack.h): sees the game's sound requests
     Soundtrack soundtrack;
+    // The arranged CD music of a fan patch (machine/cdmusic.h), when the game has a pack: it takes the classic CPS-1's music requests
+    CdMusic cdMusic;
+    uint8_t CdMusicRequest(uint8_t code);
     // A request left for the sound side as the game leaves one (sixteen bytes, the last written last), not seen by
     // the soundtrack: for the music switched over by the player. Only when the last request has been taken (the
     // sixteenth byte back to FF); false when not yet, to be tried again

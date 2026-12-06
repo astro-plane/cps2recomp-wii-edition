@@ -56,7 +56,7 @@ endif ()
 set(MACHINE_SOURCES
     video/video.cpp video/native.cpp video/native_render.cpp
     sound/z80.cpp sound/qsound.cpp sound/driver.cpp sound/okim6295.cpp third_party/ymfm_opm.cpp
-    machine/m68k.cpp machine/machine.cpp machine/cps1_sound.cpp machine/sound_board.cpp machine/soundtrack.cpp machine/eeprom.cpp machine/romset.cpp machine/cps2crypt.cpp machine/kabuki.cpp
+    machine/m68k.cpp machine/machine.cpp machine/cps1_sound.cpp machine/sound_board.cpp machine/soundtrack.cpp machine/cdmusic.cpp machine/eeprom.cpp machine/romset.cpp machine/cps2crypt.cpp machine/kabuki.cpp
     runtime/recomp.cpp runtime/recomp_z80.cpp
 )
 # The game's own sources (features, routines replaced by hand-written C++); without any, nothing is added

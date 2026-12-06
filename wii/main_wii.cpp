@@ -525,6 +525,13 @@ int main() {
     Log("MEM2 used %u KB (peak %u KB)", (unsigned)(Mem2Used() >> 10), (unsigned)(Mem2Peak() >> 10));
 
     auto machine = std::make_unique<Machine>(roms); // the interpreter: Machine's default cpuMode/soundMode
+#ifdef GAME_CD_MUSIC
+    { // the arranged CD music (an audio pack on the card, played as it is read; it is not in the repository)
+        std::string cdError;
+        if (machine->cdMusic.Open(HP("/" GAME_CD_MUSIC), cdError)) Log("CD music: " GAME_CD_MUSIC);
+        else Log("CD music: %s (the game keeps its own music)", cdError.c_str());
+    }
+#endif
 #ifdef CPS2_NATIVE
     machine->cpuMode = M68K::Mode::Native; // the translated 68000 and Z80 code (work/puzzle_fighter/gen), and the sound driver as C++
     machine->soundMode = Z80::Mode::Native;
@@ -613,6 +620,11 @@ int main() {
             }
         }
         const u64 b = gettime();
+        if (machine->cdMusic.IsOpen()) {
+            static std::vector<int16_t> cdMixed;
+            machine->cdMusic.Render(machine->audio.data(), static_cast<int>(machine->audio.size() / 2), QSound::kSampleRate, cdMixed, 0x10000);
+            if (!cdMixed.empty()) AudioPush(cdMixed.data(), static_cast<int>(cdMixed.size() / 2), CdMusic::kRate);
+        } else
         AudioPush(machine->audio.data(), static_cast<int>(machine->audio.size() / 2), QSound::kSampleRate);
         machine->audio.clear();
         if (draw) {

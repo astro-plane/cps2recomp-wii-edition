@@ -445,6 +445,23 @@ void Machine::RunSound(int cycles) {
     }
 }
 
+// A music request of the classic CPS-1 against the pack's trigger table: a song it has a track for starts the track (and, as
+// the pack says, the board's own sound side does not hear it: everything there stops, F0); its stop command stops the track
+uint8_t Machine::CdMusicRequest(uint8_t code) {
+    int gain = 0;
+    bool suppress = false;
+    const int track = cdMusic.TrackFor(code, gain, suppress);
+    if (track >= 0) {
+        cdMusic.Play(track, gain);
+        return suppress ? 0xF0 : code;
+    }
+    static const std::vector<bool> stops = cdMusic.StopCommands();
+    if (stops[code]) {
+        cdMusic.Stop();
+    }
+    return code;
+}
+
 // The classic CPS-1's Z80 and its chips for a stretch of time (`cycles` of 8 MHz). Its cycle count is the clock
 // here: it runs to the next thing its chips have due (a timer, a sample) and then that happens. Its interrupt is
 // the YM2151's line, up for as long as a timer that interrupts has run out and the program has not cleared it.
@@ -970,7 +987,7 @@ void Machine::WriteCps1(uint32_t address, uint16_t value, uint16_t mask) {
         // which its Z80 reads at F008 and F00A
         if (mask & 0x00FF) {
             // (a request: a custom soundtrack may take it, machine/soundtrack.h)
-            m_latch[address >= 0x800188] = address >= 0x800188 ? static_cast<uint8_t>(value) : soundtrack.RequestClassic(static_cast<uint8_t>(value), frame);
+            m_latch[address >= 0x800188] = address >= 0x800188 ? static_cast<uint8_t>(value) : cdMusic.IsOpen() ? CdMusicRequest(static_cast<uint8_t>(value)) : soundtrack.RequestClassic(static_cast<uint8_t>(value), frame);
             if (m_logClassic) {
                 fprintf(stderr, "68000 latch %d = %02X (frame %llu)\n", address >= 0x800188 ? 2 : 1, value & 0xFF, static_cast<unsigned long long>(frame));
             }

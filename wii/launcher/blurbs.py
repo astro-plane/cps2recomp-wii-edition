@@ -38,6 +38,9 @@ BLURBS["ffex"] = dict(BLURBS["ffight"], desc="Final Fight with the Sega CD openi
 BLURBS["cybotsex"] = dict(BLURBS.get("cybots", {}), desc="Cyberbots with a story mode, a new English dub and extra arcade content added to the CPS-2 fighter.")
 YEARS["cybotsex"] = YEARS.get("cybots", 1995)
 
+BLURBS["mshex"] = dict(BLURBS.get("msh", {}), desc="Marvel Super Heroes with a free-play Console mode, 13 fighters including Doctor Doom, Thanos and Anita, and four colors each.")
+YEARS["mshex"] = YEARS.get("msh", 1995)
+
 YEARS["mvscu"] = YEARS["mvsc"]
 if "mvsc" in BLURBS: BLURBS["mvscu"] = BLURBS["mvsc"]
 
