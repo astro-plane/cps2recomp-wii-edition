@@ -5,8 +5,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "wii", "launche
 from blurbs import BLURBS, YEARS
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 def esc(s): return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
-# Games with a game.cfg that the launcher does not list (msh: Marvel Super Heroes EX, mshex, is the one shown)
-HIDDEN = {"msh"}
+# Games with a game.cfg that the launcher does not list (msh and dstlk: their EX sets, mshex and dstlkex, are the ones shown)
+HIDDEN = {"msh", "dstlk"}
 rows = []
 for gid in sorted(os.listdir(os.path.join(root, "games"))):
     cfg = os.path.join(root, "games", gid, "game.cfg")

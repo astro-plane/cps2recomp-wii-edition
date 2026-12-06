@@ -41,6 +41,9 @@ YEARS["cybotsex"] = YEARS.get("cybots", 1995)
 BLURBS["mshex"] = dict(BLURBS.get("msh", {}), desc="Marvel Super Heroes with a free-play Console mode, 13 fighters including Doctor Doom, Thanos and Anita, and four colors each.")
 YEARS["mshex"] = YEARS.get("msh", 1995)
 
+BLURBS["dstlkex"] = dict(BLURBS.get("dstlk", {}), desc="Darkstalkers with a Console mode, playable Huitzil and Pyron, restored animations and eight palettes per fighter.")
+YEARS["dstlkex"] = YEARS.get("dstlk", 1994)
+
 YEARS["mvscu"] = YEARS["mvsc"]
 if "mvsc" in BLURBS: BLURBS["mvscu"] = BLURBS["mvsc"]
 
