@@ -754,6 +754,17 @@ bool LoadRomSet(const std::string &path, const RomList &list, RomSet &set, std::
             set.opcodes[i * 2] = static_cast<uint8_t>(w >> 8);
             set.opcodes[i * 2 + 1] = static_cast<uint8_t>(w);
         }
+        // Street Fighter Alpha 2 EX (the Arcade Patches rc5 patch): the patch's routine for the endings, at 0FAD5C, ends
+        // with jmp $12794, two bytes into the routine that builds the object list (012792, tst.b 0x118(a5)). There the
+        // 68000 reads btst d0,(a0)+, so the list is built only on frames when that bit of the patch's ROM is clear and the
+        // ending text (objects) moves in jumps of 2 or 3 pixels while the picture behind it scrolls smoothly. The jump is
+        // made to go to the routine's start, as every other one does, and the text moves a pixel every 4 frames.
+        static const uint8_t kEndingJump[] = {0x4E, 0xB9, 0x00, 0x01, 0xEC, 0xEA, 0x4E, 0xF9, 0x00, 0x01, 0x27, 0x94};
+        constexpr size_t kEndingJumpAt = 0x0FAD72;
+        if (set.set == "sfa2ex" && set.opcodes.size() >= kEndingJumpAt + sizeof kEndingJump &&
+            std::equal(std::begin(kEndingJump), std::end(kEndingJump), set.opcodes.begin() + kEndingJumpAt)) {
+            set.opcodes[kEndingJumpAt + 11] = 0x92;
+        }
     }
 
     // Graphics: four files side by side make 64-bit words, two bytes from each; or eight joined files, one byte from
@@ -914,11 +925,11 @@ bool LoadRomSet(const std::string &path, const RomList &list, RomSet &set, std::
         }
     }
     Progress("samples done");
-    if (!list.plusProgram.empty()) {
+    if (!list.plusProgram.empty() || !list.plusGraphics.empty()) { // (Ultra Street Fighter II: extra graphics and samples, no extra program)
         // CPS+: the program windows (words low byte first on the chips, like the program), the extra graphics, the
         // extra samples
         set.plus = std::make_shared<RomSet>();
-        if (list.plusProgram.size() != 1 && list.plusProgram.size() != 2) {
+        if (list.plusProgram.size() > 2) {
             error = "game.cfg: CPS+ program windows are one or two 4 MiB files";
             return false;
         }
