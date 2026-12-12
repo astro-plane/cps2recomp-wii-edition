@@ -1,0 +1,3 @@
+// Hand-kept launcher rows for games that have no games/<id>/game.cfg (asset-pack ports); tools/mkcatalog.py appends them
+  {"simpsons","The Simpsons","Beat-'em-up",1991,3,"4","simpsons",{255,255,255},"Homer, Marge, Bart and Lisa fight through Springfield to rescue Maggie from Smithers, up to four players at once.",3,{{"Attack","A / Y"},{"Jump","B / X"},{"Jump Attack","Jump, then Attack"}},0,{}},
+  {"tmnt","Teenage Mutant Ninja Turtles","Beat-'em-up",1989,3,"4","tmnt",{255,255,255},"Leonardo, Michelangelo, Donatello and Raphael take on the Foot Clan to rescue April and Splinter, up to four players at once. A coin, then Attack, brings a turtle in.",3,{{"Attack","A / Y"},{"Jump","B / X"},{"Insert coin","Z / START"}},0,{}},

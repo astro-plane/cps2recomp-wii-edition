@@ -445,6 +445,39 @@ void Machine::RunSound(int cycles) {
     }
 }
 
+// A request of a QSound board (CPS-2, CPS+) against the pack's trigger table: the game leaves a song's number in the shared
+// memory's first two bytes (soundtrack.h), and the pack's commands are those numbers (high byte 0). A song it has a track for
+// starts the track and is made "the music stops" (FF05), so the board's own music stops and nothing else changes; a song of the
+// board's own that the pack lists, and the commands FF00 and FF05, stop the track. (The fades, FF06 and FF07, are left to the
+// game's own sound side.)
+void Machine::CdMusicQsoundRequest() {
+    cdQRequests++;
+    cdQLastSong = (soundRam[0] << 8) | soundRam[1];
+    if (soundRam[0] == 0) {
+        int gain = 0;
+        bool suppress = false;
+        const int track = cdMusic.TrackFor(soundRam[1], gain, suppress);
+        if (track >= 0) {
+            cdQTracks++;
+            cdMusic.Play(track, gain);
+            if (getenv("CPS2RECOMP_CD_LOG")) {
+                fprintf(stderr, "cd music: frame %llu song %02X -> track %d\n", static_cast<unsigned long long>(frame), soundRam[1], track);
+            }
+            if (suppress) {
+                soundRam[0] = 0xFF;
+                soundRam[1] = 0x05;
+            }
+            return;
+        }
+        static const std::vector<bool> stops = cdMusic.StopCommands();
+        if (stops[soundRam[1]]) {
+            cdMusic.Stop();
+        }
+    } else if (soundRam[0] == 0xFF && (soundRam[1] == 0x00 || soundRam[1] == 0x05)) {
+        cdMusic.Stop();
+    }
+}
+
 // A music request of the classic CPS-1 against the pack's trigger table: a song it has a track for starts the track (and, as
 // the pack says, the board's own sound side does not hear it: everything there stops, F0); its stop command stops the track
 uint8_t Machine::CdMusicRequest(uint8_t code) {
@@ -453,10 +486,16 @@ uint8_t Machine::CdMusicRequest(uint8_t code) {
     const int track = cdMusic.TrackFor(code, gain, suppress);
     if (track >= 0) {
         cdMusic.Play(track, gain);
+        if (m_logClassic || getenv("CPS2RECOMP_CD_LOG")) {
+            fprintf(stderr, "cd music: frame %llu command %02X -> track %d\n", static_cast<unsigned long long>(frame), code, track);
+        }
         return suppress ? 0xF0 : code;
     }
     static const std::vector<bool> stops = cdMusic.StopCommands();
     if (stops[code]) {
+        if (getenv("CPS2RECOMP_CD_LOG") && cdMusic.Playing()) {
+            fprintf(stderr, "cd music: frame %llu stop %02X\n", static_cast<unsigned long long>(frame), code);
+        }
         cdMusic.Stop();
     }
     return code;
@@ -780,6 +819,9 @@ void Machine::WriteRegister(uint32_t address, uint16_t value, uint16_t mask) {
                 extraSound->Shared(at, static_cast<uint8_t>(value));
             }
             if (at == 0x00F && soundRam[0x00F] != 0xFF) { // (a request is there: soundtrack.h)
+                if (cdMusic.IsOpen()) {
+                    CdMusicQsoundRequest(); // (an audio pack's track for it: it may make the request "the music stops")
+                }
                 soundtrack.Request(soundRam, frame);
             }
         }
@@ -965,6 +1007,9 @@ void Machine::WriteCps1(uint32_t address, uint16_t value, uint16_t mask) {
             const uint32_t at = (address - 0xF18000) / 2;
             soundRam[at] = static_cast<uint8_t>(value);
             if (at == 0x00F && soundRam[0x00F] != 0xFF) { // (a request is there: soundtrack.h)
+                if (cdMusic.IsOpen()) {
+                    CdMusicQsoundRequest(); // (an audio pack's track for it: it may make the request "the music stops")
+                }
                 soundtrack.Request(soundRam, frame);
             }
         }

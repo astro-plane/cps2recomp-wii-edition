@@ -2,17 +2,21 @@
 // The Wii launcher: a 4:3 front end that lists the games, shows their art, keeps the settings and DIP switches, and starts
 // the chosen game's program (sd:/cps2/games/<id>.dol). Drawn with GX in 640x480; no scanline effects (the screen is a CRT).
 //   art:      sd:/cps2/art/<id>/logo.png|jpg and shot1..shot4.png|jpg
-//   settings: sd:/cps2/cps2.cfg (video, filter, renderer: read by the games too), sd:/cps2/launcher.cfg (favourites)
+//   settings: sd:/cps2/cps2.cfg (video, filter, renderer: read by the games too), sd:/cps2/launcher.cfg (favourites, theme)
 //   DIP:      sd:/cps2/<rom set>.dip (three hex bytes, read by the games)
 #include <fat.h>
 #include <gccore.h>
 #include <malloc.h>
 #include <ogc/cache.h>
 #include <ogc/conf.h>
+#include <ogc/es.h>
 #include <ogc/lwp_watchdog.h>
 #include <ogc/usb.h>
-#include <asndlib.h>
+#define g_last wa_g_last // (the audio file has a g_last of its own)
+#include "../wii_audio.cpp"
+#undef g_last
 #include "../astropad.h"
+#include "../home.h"
 #if __has_include("sfx.h")
 #include "sfx.h"
 #define HAVE_SFX 1
@@ -27,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -42,10 +47,9 @@
 #include "cheats.h"
 #include "font.h"
 
-#define HOME "sd:/cps2"
 
 static void Log(const char *m) {
-    if (FILE *f = fopen("sd:/cps2/launcher.log", "a")) {
+    if (FILE *f = fopen(HP("/launcher.log"), "a")) {
         fprintf(f, "%s\n", m);
         fflush(f);
         fclose(f);
@@ -56,7 +60,9 @@ static void Log(const char *m) {
 static GXRModeObj *g_rmode;
 static void *g_xfb[2];
 static int g_fb;
-static GXTexObj g_fontTex;
+static GXTexObj g_atlasTex[kNumAtlas], g_cornerTex, g_ringTex, g_shadowTex, g_blurTex, g_orbTex;
+static GXTexObj *g_bound; // what is loaded in texture map 0
+static void *g_blurBuf;
 static int g_mode = -1; // what the TEV is set up for: 0 colour only, 1 font, 2 image
 
 typedef u32 Col; // 0xRRGGBBAA
@@ -65,6 +71,91 @@ static inline Col Alpha(Col c, u32 a) { return (c & 0xFFFFFF00u) | (a & 255); }
 static inline Col Mix(Col a, Col b, int t /*0-255*/) {
     auto ch = [&](int s) { return (u32)((((a >> s) & 255) * (255 - t) + ((b >> s) & 255) * t) / 255); };
     return (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+}
+
+static void BindTex(GXTexObj *t) {
+    if (g_bound == t) return;
+    g_bound = t;
+    GX_LoadTexObj(t, GX_TEXMAP0);
+}
+
+// ---- soft-edged shapes: textures made at start. IA8 is tiled 4x4: alpha, then intensity (always full)
+static void IA8Put(u8 *buf, int W, int x, int y, int a) {
+    u8 *p = buf + ((y >> 2) * (W >> 2) + (x >> 2)) * 32 + (y & 3) * 8 + (x & 3) * 2;
+    p[0] = (u8)(a < 0 ? 0 : a > 255 ? 255 : a);
+    p[1] = 255;
+}
+static const int kCr[8] = {2, 3, 4, 5, 6, 8, 10, 12}; // the corner radii that have a mask (16 pixels each, side by side)
+static u8 *g_cornerBuf, *g_ringBuf, *g_shadowBuf, *g_orbBuf;
+static void MakeMasks() {
+    // corner masks: a quarter circle, 8x8 samples a pixel; outside the quarter it is all inside the shape
+    const int CW = 128, CHh = 16;
+    g_cornerBuf = (u8 *)memalign(32, CW * CHh * 2);
+    for (int m = 0; m < 8; m++) {
+        const int R = kCr[m];
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++) {
+                int a = 255;
+                if (x < R && y < R) {
+                    int in = 0;
+                    for (int sy = 0; sy < 8; sy++)
+                        for (int sx = 0; sx < 8; sx++) {
+                            const float dx = R - (x + (sx + 0.5f) / 8), dy = R - (y + (sy + 0.5f) / 8);
+                            in += dx * dx + dy * dy <= (float)R * R;
+                        }
+                    a = in * 255 / 64;
+                }
+                IA8Put(g_cornerBuf, CW, m * 16 + x, y, a);
+            }
+    }
+    DCFlushRange(g_cornerBuf, CW * CHh * 2);
+    GX_InitTexObj(&g_cornerTex, g_cornerBuf, CW, CHh, GX_TF_IA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    GX_InitTexObjFilterMode(&g_cornerTex, GX_LINEAR, GX_LINEAR);
+    // corner rings (a 2-pixel border following the corner), for panels whose fill is see-through
+    g_ringBuf = (u8 *)memalign(32, CW * CHh * 2);
+    for (int m = 0; m < 8; m++) {
+        const int R = kCr[m];
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++) {
+                int a = 0;
+                if (x < R && y < R) {
+                    int in = 0;
+                    for (int sy = 0; sy < 8; sy++)
+                        for (int sx = 0; sx < 8; sx++) {
+                            const float dx = R - (x + (sx + 0.5f) / 8), dy = R - (y + (sy + 0.5f) / 8);
+                            const float d2 = dx * dx + dy * dy, ri = (float)(R - 2) * (R - 2);
+                            in += d2 <= (float)R * R && d2 >= ri;
+                        }
+                    a = in * 255 / 64;
+                }
+                IA8Put(g_ringBuf, CW, m * 16 + x, y, a);
+            }
+    }
+    DCFlushRange(g_ringBuf, CW * CHh * 2);
+    GX_InitTexObj(&g_ringTex, g_ringBuf, CW, CHh, GX_TF_IA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    GX_InitTexObjFilterMode(&g_ringTex, GX_LINEAR, GX_LINEAR);
+    // an orb of light for the background: white, opaque in the middle, fading to nothing at the edge
+    g_orbBuf = (u8 *)memalign(32, 64 * 64 * 2);
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) {
+            const float dx = (x + 0.5f - 32) / 32, dy = (y + 0.5f - 32) / 32, r = sqrtf(dx * dx + dy * dy);
+            const float a = r >= 1 ? 0 : r < 0.55f ? 1.0f - 0.5f * (r / 0.55f) : 0.5f * (1 - r) / 0.45f;
+            IA8Put(g_orbBuf, 64, x, y, (int)(255.0f * a * a + 0.5f)); // (squared: a softer shoulder)
+        }
+    DCFlushRange(g_orbBuf, 64 * 64 * 2);
+    GX_InitTexObj(&g_orbTex, g_orbBuf, 64, 64, GX_TF_IA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    GX_InitTexObjFilterMode(&g_orbTex, GX_LINEAR, GX_LINEAR);
+    // shadow: 64x64, a 24-pixel soft edge each side of a 16-pixel core (drawn as nine pieces)
+    g_shadowBuf = (u8 *)memalign(32, 64 * 64 * 2);
+    auto edge = [](int t) { // 0 outside .. 1 inside, a Gaussian's edge (sigma 6)
+        const float d = (t < 32 ? (t + 0.5f) - 24.0f : 40.0f - (t + 0.5f));
+        return 0.5f * (1.0f + erff(d / (6.0f * 1.41421356f)));
+    };
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) IA8Put(g_shadowBuf, 64, x, y, (int)(255.0f * edge(x) * edge(y) + 0.5f));
+    DCFlushRange(g_shadowBuf, 64 * 64 * 2);
+    GX_InitTexObj(&g_shadowTex, g_shadowBuf, 64, 64, GX_TF_IA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    GX_InitTexObjFilterMode(&g_shadowTex, GX_LINEAR, GX_LINEAR);
 }
 
 static void GxInit() {
@@ -118,9 +209,13 @@ static void GxInit() {
     guMtxIdentity(mv);
     GX_LoadPosMtxImm(mv, GX_PNMTX0);
 
-    DCFlushRange((void *)kFont, sizeof kFont);
-    GX_InitTexObj(&g_fontTex, (void *)kFont, kFontW, kFontH, GX_TF_IA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-    GX_InitTexObjFilterMode(&g_fontTex, GX_LINEAR, GX_LINEAR);
+    DCFlushRange((void *)kFontData, sizeof kFontData);
+    for (int i = 0; i < kNumAtlas; i++) {
+        GX_InitTexObj(&g_atlasTex[i], (void *)(kFontData + kAtlas[i].offset), kAtlas[i].w, kAtlas[i].h, GX_TF_IA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+        GX_InitTexObjFilterMode(&g_atlasTex[i], GX_LINEAR, GX_LINEAR);
+    }
+    MakeMasks();
+    g_blurBuf = memalign(32, GX_GetTexBufferSize(g_rmode->fbWidth / 2, g_rmode->efbHeight / 2, GX_TF_RGB565, GX_FALSE, 0));
     GX_InvalidateTexAll();
 }
 
@@ -133,7 +228,6 @@ static void SetMode(int m) {
     } else {
         GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
         GX_SetTevOp(GX_TEVSTAGE0, GX_MODULATE);
-        if (m == 1) GX_LoadTexObj(&g_fontTex, GX_TEXMAP0);
     }
 }
 
@@ -154,27 +248,95 @@ static void RectV(float x, float y, float w, float h, Col top, Col bottom) {
 }
 static void Rect(float x, float y, float w, float h, Col c) { RectV(x, y, w, h, c, c); }
 
-// a rounded rectangle filled top to bottom: the corners follow a quarter circle, one pixel row at a time
+// a rounded rectangle filled top to bottom, the corners anti-aliased (nine pieces: four corner masks, edges, middle)
 static void RoundFill(float x, float y, float w, float h, float r, Col top, Col bot) {
     if (w <= 0 || h <= 0) return;
-    int n = (int)r;
-    if (n * 2 > (int)h) n = (int)h / 2;
-    if (n < 1) {
+    float rr = std::min(r, std::min(w, h) * 0.5f);
+    if (rr < 1.5f) {
         RectV(x, y, w, h, top, bot);
         return;
     }
+    int m = 0;
+    for (int i = 1; i < 8; i++)
+        if (fabsf(kCr[i] - rr) < fabsf(kCr[m] - rr)) m = i;
+    const float R = (float)kCr[m];
+    SetMode(1);
+    BindTex(&g_cornerTex);
     auto at = [&](float yy) { int t = (int)(255.0f * (yy - y) / h); return Mix(top, bot, t < 0 ? 0 : t > 255 ? 255 : t); };
-    for (int i = 0; i < n; i++) {
-        const float dy = n - i - 0.5f;
-        const float inset = n - sqrtf((float)n * n - dy * dy);
-        RectV(x + inset, y + i, w - 2 * inset, 1, at(y + i), at(y + i + 1));
-        RectV(x + inset, y + h - 1 - i, w - 2 * inset, 1, at(y + h - 1 - i), at(y + h - i));
-    }
-    RectV(x, y + n, w, h - 2 * n, at(y + n), at(y + h - n));
+    const float u0 = m * 16 / 128.0f, u1 = (m * 16 + R) / 128.0f, v1 = R / 16.0f;
+    const float su = (m * 16 + R + 1.5f) / 128.0f, sv = (R + 1.5f) / 16.0f; // a solid texel: for the pieces that are all inside
+    const float xs[4] = {x, x + rr, x + w - rr, x + w}, ys[4] = {y, y + rr, y + h - rr, y + h};
+    GX_Begin(GX_QUADS, GX_VTXFMT0, 36);
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 3; i++) {
+            const bool cx = i != 1, cy = j != 1; // a corner piece uses the mask, flipped for the right and bottom
+            float ua = su, ub = su, va = sv, vb = sv;
+            if (cx && cy) {
+                ua = i == 0 ? u0 : u1; ub = i == 0 ? u1 : u0;
+                va = j == 0 ? 0.0f : v1; vb = j == 0 ? v1 : 0.0f;
+            }
+            V(xs[i], ys[j], at(ys[j]), ua, va);
+            V(xs[i + 1], ys[j], at(ys[j]), ub, va);
+            V(xs[i + 1], ys[j + 1], at(ys[j + 1]), ub, vb);
+            V(xs[i], ys[j + 1], at(ys[j + 1]), ua, vb);
+        }
+    GX_End();
 }
-// a panel with rounded corners, a border and a vertical fill
+// a 2-pixel border that follows the rounded corners (a ring), over whatever is behind
+static void RoundRing(float x, float y, float w, float h, float r, Col c) {
+    float rr = std::min(r, std::min(w, h) * 0.5f);
+    if (rr < 2.5f) {
+        Rect(x, y, w, 2, c); Rect(x, y + h - 2, w, 2, c); Rect(x, y + 2, 2, h - 4, c); Rect(x + w - 2, y + 2, 2, h - 4, c);
+        return;
+    }
+    int m = 0;
+    for (int i = 1; i < 8; i++)
+        if (fabsf(kCr[i] - rr) < fabsf(kCr[m] - rr)) m = i;
+    const float R = (float)kCr[m];
+    Rect(x + rr, y, w - 2 * rr, 2, c);
+    Rect(x + rr, y + h - 2, w - 2 * rr, 2, c);
+    Rect(x, y + rr, 2, h - 2 * rr, c);
+    Rect(x + w - 2, y + rr, 2, h - 2 * rr, c);
+    SetMode(1);
+    BindTex(&g_ringTex);
+    const float u0 = m * 16 / 128.0f, u1 = (m * 16 + R) / 128.0f, v1 = R / 16.0f;
+    const float xs[2][2] = {{x, x + rr}, {x + w - rr, x + w}}, ys[2][2] = {{y, y + rr}, {y + h - rr, y + h}};
+    GX_Begin(GX_QUADS, GX_VTXFMT0, 16);
+    for (int j = 0; j < 2; j++)
+        for (int i = 0; i < 2; i++) {
+            const float ua = i == 0 ? u0 : u1, ub = i == 0 ? u1 : u0, va = j == 0 ? 0.0f : v1, vb = j == 0 ? v1 : 0.0f;
+            V(xs[i][0], ys[j][0], c, ua, va);
+            V(xs[i][1], ys[j][0], c, ub, va);
+            V(xs[i][1], ys[j][1], c, ub, vb);
+            V(xs[i][0], ys[j][1], c, ua, vb);
+        }
+    GX_End();
+}
+// a soft shadow behind a box: `soft` scales the blur (1 is a sigma of 6 pixels); it reaches 24 * soft pixels out
+static void Shadow(float x, float y, float w, float h, float soft, Col c) {
+    if (w <= 0 || h <= 0) return;
+    SetMode(1);
+    BindTex(&g_shadowTex);
+    const float M = 24.0f * soft;
+    const float xs[4] = {x - M, x, x + w, x + w + M}, ys[4] = {y - M, y, y + h, y + h + M};
+    const float us[4] = {0, 24 / 64.0f, 40 / 64.0f, 1}, vs[4] = {0, 24 / 64.0f, 40 / 64.0f, 1};
+    GX_Begin(GX_QUADS, GX_VTXFMT0, 36);
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 3; i++) {
+            V(xs[i], ys[j], c, us[i], vs[j]);
+            V(xs[i + 1], ys[j], c, us[i + 1], vs[j]);
+            V(xs[i + 1], ys[j + 1], c, us[i + 1], vs[j + 1]);
+            V(xs[i], ys[j + 1], c, us[i], vs[j + 1]);
+        }
+    GX_End();
+}
+// a panel with rounded corners, a border and a vertical fill; a big one sits on a soft shadow
 static void Panel(float x, float y, float w, float h, Col top, Col bottom, Col border, float r = 5) {
-    if (border & 255) {
+    if (h >= 22 && w >= 40 && (top & 255) > 128) Shadow(x, y + 2, w, h, 0.4f, 0x00000070);
+    if ((border & 255) && ((top & 255) < 255 || (bottom & 255) < 255)) { // a see-through fill: the border laid over it, not under
+        RoundFill(x, y, w, h, r, top, bottom);
+        RoundRing(x, y, w, h, r, border);
+    } else if (border & 255) {
         RoundFill(x, y, w, h, r, border, border);
         RoundFill(x + 2, y + 2, w - 4, h - 4, std::max(1.0f, r - 2), top, bottom);
     } else {
@@ -182,36 +344,77 @@ static void Panel(float x, float y, float w, float h, Col top, Col bottom, Col b
     }
 }
 
+// the picture so far, blurred (the screen copied to half size twice and stretched back: a soft backdrop), then dimmed
+static void BlurScreen() {
+    const int bw = g_rmode->fbWidth / 2, bh = g_rmode->efbHeight / 2;
+    GX_InitTexObj(&g_blurTex, g_blurBuf, bw, bh, GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    GX_InitTexObjFilterMode(&g_blurTex, GX_LINEAR, GX_LINEAR);
+    for (int pass = 0; pass < 2; pass++) {
+        GX_SetTexCopySrc(0, 0, g_rmode->fbWidth, g_rmode->efbHeight);
+        GX_SetTexCopyDst(bw, bh, GX_TF_RGB565, GX_TRUE);
+        GX_CopyTex(g_blurBuf, GX_FALSE);
+        GX_PixModeSync();
+        GX_InvalidateTexAll();
+        SetMode(2);
+        GX_LoadTexObj(&g_blurTex, GX_TEXMAP0);
+        g_bound = nullptr;
+        const Col w = 0xffffffff;
+        GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+        V(0, 0, w, 0, 0);
+        V(640, 0, w, 1, 0);
+        V(640, 480, w, 1, 1);
+        V(0, 480, w, 0, 1);
+        GX_End();
+    }
+}
+static void Dim(Col c) {
+    BlurScreen();
+    Rect(0, 0, 640, 480, c);
+}
+
+static int PickAtlas(float size) { // small text: Orbitron (0-5), titles: Michroma (6-9); the baked size nearest the asked one
+    int best = size < 15 ? 0 : 6;
+    const int last = size < 15 ? 5 : kNumAtlas - 1;
+    for (int i = best; i <= last; i++)
+        if (fabsf(kAtlas[i].size - size) < fabsf(kAtlas[best].size - size)) best = i;
+    return best;
+}
 static float TextW(const char *s, float size) {
-    const float k = size / 23.0f;
+    const FontAtlas &a = kAtlas[PickAtlas(size)];
+    const float k = size / a.size;
     float w = 0;
     for (; *s; s++) {
         const int c = (unsigned char)*s;
-        w += (c >= 32 && c < 127 ? kFontAdv[c - 32] : 8) * k;
+        w += (c >= 32 && c < 127 ? a.adv[c - 32] + a.track : a.size * 0.6f) * k;
     }
     return w;
 }
 static void Text(float x, float y, float size, Col c, const char *s) {
+    const int ai = PickAtlas(size);
+    const FontAtlas &a = kAtlas[ai];
     SetMode(1);
-    const float k = size / 23.0f;
+    BindTex(&g_atlasTex[ai]);
+    const float k = size / a.size;
+    const bool exact = fabsf(k - 1.0f) < 0.02f;
+    if (exact) { x = floorf(x + 0.5f); y = floorf(y + 0.5f); } // whole pixels: the baked glyphs stay sharp
     x -= k;
     y -= 2 * k;
     GX_Begin(GX_QUADS, GX_VTXFMT0, 4 * (int)strlen(s));
     for (; *s; s++) {
         const int ch = (unsigned char)*s;
         if (ch < 32 || ch >= 127) {
-            x += 8 * k;
+            x += a.size * 0.6f * k;
             continue;
         }
         const int i = ch - 32;
-        const float u0 = ((i % kFontCols) * kFontCellW + 0.5f) / kFontW, u1 = ((i % kFontCols + 1) * kFontCellW - 0.5f) / kFontW;
-        const float v0 = ((i / kFontCols) * kFontCellH + 0.5f) / kFontH, v1 = ((i / kFontCols + 1) * kFontCellH - 0.5f) / kFontH;
-        const float w = kFontCellW * k, h = kFontCellH * k;
+        const float u0 = (float)((i % a.cols) * a.cellW) / a.w, u1 = (float)((i % a.cols + 1) * a.cellW) / a.w;
+        const float v0 = (float)((i / a.cols) * a.cellH) / a.h, v1 = (float)((i / a.cols + 1) * a.cellH) / a.h;
+        const float w = a.cellW * k, h = a.cellH * k;
         V(x, y, c, u0, v0);
         V(x + w, y, c, u1, v0);
         V(x + w, y + h, c, u1, v1);
         V(x, y + h, c, u0, v1);
-        x += kFontAdv[i] * k;
+        x += (a.adv[i] + a.track) * k;
     }
     GX_End();
 }
@@ -358,10 +561,10 @@ static void ArtStep(int game) {
     if (g_artStep > 5 || game < 0) return;
     char base[160];
     if (g_artStep == 0) {
-        snprintf(base, sizeof base, HOME "/art/%s/logo", kGames[game].id);
+        snprintf(base, sizeof base, HP("/art/%s/logo"), kGames[game].id);
         LoadImg(base, g_logo);
     } else {
-        snprintf(base, sizeof base, HOME "/art/%s/shot%d", kGames[game].id, g_artStep);
+        snprintf(base, sizeof base, HP("/art/%s/shot%d"), kGames[game].id, g_artStep);
         if (LoadImg(base, g_shot[g_shots])) g_shots++;
     }
     g_artStep++;
@@ -370,6 +573,7 @@ static void ArtStep(int game) {
 static void Image(Img &im, float x, float y, float w, float h, int alpha = 255) {
     SetMode(2);
     GX_LoadTexObj(&im.tex, GX_TEXMAP0);
+    g_bound = nullptr; // (the shared bind is not this)
     const Col c = C(255, 255, 255, alpha);
     GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
     V(x, y, c, 0, 1);
@@ -468,7 +672,7 @@ static unsigned ReadPads() {
     set(wd & WPAD_BUTTON_1, kX, 2);
     set(wd & WPAD_BUTTON_MINUS, kTest, 2);
     set(wd & WPAD_BUTTON_PLUS, kR, 2);
-    const unsigned ap = astropad::Bits();
+    const unsigned ap = astropad::Bits(0) | astropad::Bits(1);
     set(ap & astropad::kUp, kUp, 3);
     set(ap & astropad::kDown, kDown, 3);
     set(ap & astropad::kLeft, kLeft, 3);
@@ -523,11 +727,13 @@ static void ApplyAlign() {
 }
 static bool g_fav[kNumGames];
 static int g_last = -1;
+static int g_theme = 0; // index into kThemes: 0 Crimson-Violet (default)
+static const int kNumThemes = 22; // (the first five are the original cabinet palettes; the rest come from the HTML frontends)
 
-static bool g_music = true, g_sfx = true, g_aup;
+static bool g_music = false, g_sfx = true, g_aup;
 static void ReadCfg() {
     char line[200];
-    if (FILE *f = fopen(HOME "/cps2.cfg", "r")) {
+    if (FILE *f = fopen(HP("/cps2.cfg"), "r")) {
         while (fgets(line, sizeof line, f)) {
             if (line[0] == '#') continue;
             if (strstr(line, "filter")) g_sharp = strstr(line, "sharp") != nullptr;
@@ -539,16 +745,18 @@ static void ReadCfg() {
         }
         fclose(f);
     }
-    if (FILE *f = fopen(HOME "/launcher.cfg", "r")) {
+    if (FILE *f = fopen(HP("/launcher.cfg"), "r")) {
         while (fgets(line, sizeof line, f)) {
             char id[64];
             if (sscanf(line, "fav = %63s", id) == 1) {
                 for (int i = 0; i < kNumGames; i++)
                     if (!strcmp(kGames[i].id, id)) g_fav[i] = true;
             } else if (!strncmp(line, "music = ", 8)) {
-                g_music = atoi(line + 8) != 0;
+                /* (no menu music any more) */
             } else if (!strncmp(line, "sfx = ", 6)) {
                 g_sfx = atoi(line + 6) != 0;
+            } else if (!strncmp(line, "theme = ", 8)) {
+                g_theme = std::max(0, std::min(kNumThemes - 1, atoi(line + 8)));
             } else if (sscanf(line, "last = %63s", id) == 1) {
                 for (int i = 0; i < kNumGames; i++)
                     if (!strcmp(kGames[i].id, id)) g_last = i;
@@ -558,103 +766,108 @@ static void ReadCfg() {
     }
 }
 
-// ---- menu music: sd:/cps2/theme.pcm (32 kHz, 16-bit, stereo, big-endian), looped, streamed by a thread
-static void AudioUp() { if (!g_aup) { ASND_Init(); ASND_Pause(0); g_aup = true; } }
-static void AudioDown() { if (g_aup) { ASND_End(); g_aup = false; } }
+// ---- sound: the menu music (sd:/cps2/theme.pcm: 32 kHz, 16-bit, stereo, big-endian, looped) and the menu sounds, mixed by a thread into the
+// same ring and DMA the games use (wii_audio.cpp); not ASND, which played nothing on this console
+static const int kMusBuf = 16384;
+static const int kMixFrames = 320, kMixRate = 32000; // a mix of 10 ms at a time
+struct SfxVoice { const s16 *d; volatile int n; volatile float pos; };
+static SfxVoice g_sv[10];
+static volatile bool g_mplay, g_mstop;
+static bool g_mthrOn;
+static lwp_t g_mthr;
+static volatile int g_mcb;
 static void Sfx(int i) {
 #ifdef HAVE_SFX
-    if (!g_sfx || !g_aup) return;
+    if (!g_sfx || !g_aup || i < 0 || i > 9) return;
     static bool fl;
-    if (!fl) { for (int k = 0; k < 10; k++) DCFlushRange((void *)kSfxD[k], kSfxN[k]); fl = true; }
-    ASND_SetVoice(1 + i, VOICE_MONO_16BIT, 48000, 0, (void *)kSfxD[i], kSfxN[i], 255, 255, nullptr);
+    if (!fl) {
+        for (int k = 0; k < 10; k++) { DCFlushRange((void *)kSfxD[k], kSfxN[k]); g_sv[k].d = (const s16 *)kSfxD[k]; }
+        fl = true;
+    }
+    g_sv[i].n = (int)(kSfxN[i] / 2);
+    g_sv[i].pos = 0;
 #else
     (void)i;
 #endif
 }
-static const int kMusBuf = 16384;
-static u8 *g_mbuf[4], *g_msil;
-static volatile int g_mfilled, g_mplayed;
-static volatile bool g_mstop, g_mon;
-static lwp_t g_mthr;
-static volatile int g_mcb;
-static void MusCb(s32 v) {
-    g_mcb = g_mcb + 1;
-    if (g_mfilled > g_mplayed) {
-        if (ASND_AddVoice(v, g_mbuf[g_mplayed & 3], kMusBuf) == SND_OK) g_mplayed = g_mplayed + 1;
-    } else {
-        ASND_AddVoice(v, g_msil, kMusBuf);
-    }
-}
-static void *MusThread(void *) {
-    Log("music: thread start");
-    FILE *f = fopen(HOME "/theme.pcm", "rb");
-    if (!f) { Log("music: cannot open theme.pcm"); return nullptr; }
-    Log("music: theme.pcm open");
-    auto fill = [&](u8 *b) {
-        int got = 0;
-        while (got < kMusBuf) {
-            size_t n = fread(b + got, 1, kMusBuf - got, f);
-            if (n == 0) {
-                if (ftell(f) == 0) { memset(b + got, 0, kMusBuf - got); break; }
-                fseek(f, 0, SEEK_SET);
-                continue;
-            }
-            got += (int)n;
-        }
-        DCFlushRange(b, kMusBuf);
-    };
-    fill(g_mbuf[0]);
-    fill(g_mbuf[1]);
-    g_mfilled = 2;
-    g_mplayed = 1;
-    { char b[64]; snprintf(b, sizeof b, "music: SetVoice -> %d", (int)ASND_SetVoice(0, VOICE_STEREO_16BIT, 32000, 0, g_mbuf[0], kMusBuf, 200, 200, MusCb)); Log(b); }
-    if (ASND_AddVoice(0, g_mbuf[1], kMusBuf) == SND_OK) g_mplayed = 2; // (the queue starts full: the callback goes on from there)
-    int lastcb = 0, logs = 0;
+static void *MixThread(void *) {
+    Log("audio: mixer start");
+    static u8 mb[kMusBuf] __attribute__((aligned(32)));
+    FILE *f = nullptr;
+    int mn = 0, mat = 0; // bytes held in mb, and the read position
+    static s16 mix[kMixFrames * 2];
     while (!g_mstop) {
-        if (g_mcb - lastcb >= 16 && logs < 6) {
-            lastcb = g_mcb; logs++;
-            char lb[96]; snprintf(lb, sizeof lb, "music: cb %d played %d filled %d status %d", (int)g_mcb, (int)g_mplayed, (int)g_mfilled, (int)ASND_StatusVoice(0)); Log(lb);
+        if (AudioRing() >= 3072) { usleep(3000); continue; }
+        const bool music = g_mplay && g_music;
+        if (music && !f) {
+            f = fopen(HP("/theme.pcm"), "rb");
+            Log(f ? "music: theme.pcm open" : "music: cannot open theme.pcm");
+            if (!f) g_mplay = false;
         }
-        if (g_mfilled - g_mplayed < 2) {
-            fill(g_mbuf[g_mfilled & 3]);
-            g_mfilled = g_mfilled + 1;
-        } else {
-            usleep(4000);
+        for (int i = 0; i < kMixFrames; i++) {
+            int l = 0, r = 0;
+            if (music && f) {
+                if (mat + 4 > mn) { // the next block of the file, from the top again at its end
+                    size_t got = fread(mb, 1, kMusBuf, f);
+                    if (got < 4) { fseek(f, 0, SEEK_SET); got = fread(mb, 1, kMusBuf, f); }
+                    mn = (int)(got & ~3u);
+                    mat = 0;
+                }
+                if (mat + 4 <= mn) {
+                    l = (int)(*(const s16 *)(mb + mat) * 0.78f);
+                    r = (int)(*(const s16 *)(mb + mat + 2) * 0.78f);
+                    mat += 4;
+                }
+            }
+            for (int v = 0; v < 10; v++) {
+                const int n = g_sv[v].n;
+                const float p = g_sv[v].pos;
+                if (p < n && g_sv[v].d) {
+                    const int s = (int)(g_sv[v].d[(int)p] * 0.9f);
+                    l += s;
+                    r += s;
+                    g_sv[v].pos = p + 1.5f; // 48 kHz voices at a 32 kHz mix
+                }
+            }
+            mix[2 * i] = (s16)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+            mix[2 * i + 1] = (s16)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
         }
+        AudioPush(mix, kMixFrames, kMixRate);
+        g_mcb = g_mcb + 1;
+        if (g_mcb == 100 || g_mcb == 1000) { char b[64]; snprintf(b, sizeof b, "audio: %d mixes, ring %u", (int)g_mcb, AudioRing()); Log(b); }
     }
-    ASND_StopVoice(0);
-    fclose(f);
+    if (f) fclose(f);
     return nullptr;
 }
-static void MusicStart() {
-    if (g_mon || !g_music) return;
-    if (!g_mbuf[0]) {
-        for (auto &b : g_mbuf) b = (u8 *)memalign(32, kMusBuf);
-        g_msil = (u8 *)memalign(32, kMusBuf);
-        memset(g_msil, 0, kMusBuf);
-        DCFlushRange(g_msil, kMusBuf);
-    }
+static void AudioUp() {
+    if (g_aup) return;
+    AudioOpen();
     g_mstop = false;
-    g_mon = LWP_CreateThread(&g_mthr, MusThread, nullptr, nullptr, 32768, 64) == 0;
-    Log(g_mon ? "music: started" : "music: thread create failed");
+    g_mthrOn = LWP_CreateThread(&g_mthr, MixThread, nullptr, nullptr, 32768, 64) == 0;
+    Log(g_mthrOn ? "audio: up" : "audio: thread create failed");
+    g_aup = true;
 }
-static void MusicStop() {
-    if (!g_mon) return;
+static void AudioDown() {
+    if (!g_aup) return;
     g_mstop = true;
-    LWP_JoinThread(g_mthr, nullptr);
-    g_mon = false;
+    if (g_mthrOn) LWP_JoinThread(g_mthr, nullptr);
+    g_mthrOn = false;
+    AudioClose();
+    g_aup = false;
 }
+static void MusicStart() { g_music = false; g_mplay = false; } // (the menu music is gone; the menu sounds stay)
+static void MusicStop() { g_mplay = false; }
 static void WriteCfg() {
-    if (FILE *f = fopen(HOME "/cps2.cfg", "w")) {
+    if (FILE *f = fopen(HP("/cps2.cfg"), "w")) {
         fprintf(f, "video = %s\nfilter = %s\nrenderer = %s\nframeskip = 0\nalignx = %d\naligny = %d\ndeflicker = %d\n", g_video == 0 ? "480i" : g_video == 1 ? "240p" : "480p", g_sharp ? "sharp" : "smooth", g_gpu ? "gx" : "cpu", g_ax, g_ay, g_defl ? 1 : 0);
         fclose(f);
     }
 }
 static void WriteFav(int last) {
-    if (FILE *f = fopen(HOME "/launcher.cfg", "w")) {
+    if (FILE *f = fopen(HP("/launcher.cfg"), "w")) {
         for (int i = 0; i < kNumGames; i++)
             if (g_fav[i]) fprintf(f, "fav = %s\n", kGames[i].id);
-        fprintf(f, "music = %d\nsfx = %d\n", g_music ? 1 : 0, g_sfx ? 1 : 0);
+        fprintf(f, "music = %d\nsfx = %d\ntheme = %d\n", g_music ? 1 : 0, g_sfx ? 1 : 0, g_theme);
         if (last >= 0) fprintf(f, "last = %s\n", kGames[last].id);
         fclose(f);
     }
@@ -662,7 +875,7 @@ static void WriteFav(int last) {
 static void LoadDip(const Game &g, u8 *dip) {
     memcpy(dip, g.dip, 3);
     char path[128];
-    snprintf(path, sizeof path, HOME "/%s.dip", g.romset);
+    snprintf(path, sizeof path, HP("/%s.dip"), g.romset);
     unsigned a, b, c;
     if (FILE *f = fopen(path, "r")) {
         if (fscanf(f, "%x %x %x", &a, &b, &c) == 3) {
@@ -675,7 +888,7 @@ static void LoadDip(const Game &g, u8 *dip) {
 }
 static void SaveDip(const Game &g, const u8 *dip) {
     char path[128];
-    snprintf(path, sizeof path, HOME "/%s.dip", g.romset);
+    snprintf(path, sizeof path, HP("/%s.dip"), g.romset);
     if (FILE *f = fopen(path, "w")) {
         fprintf(f, "%02X %02X %02X\n", dip[0], dip[1], dip[2]);
         fclose(f);
@@ -683,13 +896,17 @@ static void SaveDip(const Game &g, const u8 *dip) {
 }
 static bool Installed(int i) {
     char path[128];
-    snprintf(path, sizeof path, HOME "/games/%s.dol", kGames[i].id);
+    snprintf(path, sizeof path, HP("/games/%s.dol"), kGames[i].id);
     struct stat st;
     if (stat(path, &st) != 0) return false;
+    if (!strcmp(kGames[i].id, "simpsons") || !strcmp(kGames[i].id, "tmnt") || !strcmp(kGames[i].id, "outrunners")) { // (not a ROM folder: the asset pack made from the ROM set on a computer)
+        snprintf(path, sizeof path, HP("/%s.assets"), kGames[i].id);
+        return stat(path, &st) == 0;
+    }
     // the game's ROM set has to be on the card too: a folder, or a .zip or .7z
     const char *ext[3] = {"", ".zip", ".7z"};
     for (int e = 0; e < 3; e++) {
-        snprintf(path, sizeof path, HOME "/rom/%s%s", kGames[i].romset, ext[e]);
+        snprintf(path, sizeof path, HP("/rom/%s%s"), kGames[i].romset, ext[e]);
         if (stat(path, &st) == 0) return true;
     }
     return false;
@@ -708,11 +925,28 @@ static void *ArenaAlloc(u32 n) {
 // ---------------------------------------------------------------- the screens
 
 static std::vector<int> g_list;
-static int g_tab; // 0 all, 1 CPS-1, 2 CPS-2, 3 favourites
+static const int kTabs = 6;
+static int g_tab; // 0 all, 1 CPS-1, 2 CPS-2, 3 Konami, 4 Sega, 5 favourites
+static const int kRows = 8; // game rows on screen
 static int g_sel, g_top;
 static int g_installedCount;
 static bool g_inst[kNumGames];
 static unsigned g_frame;
+// a name that does not fit slides to and fro inside its box (pausing at each end); one that fits is just drawn
+static void TextSlide(float x, float y, float size, Col c, const char *s, float maxw) {
+    const float over = TextW(s, size) - maxw;
+    if (over <= 0) {
+        Text(x, y, size, c, s);
+        return;
+    }
+    const int hold = 50, run = (int)(over * 0.7f) + 1; // a pixel and a half a frame
+    const int t = (int)(g_frame % (2 * (hold + run)));
+    const int u = t < hold ? 0 : t < hold + run ? t - hold : t < 2 * hold + run ? run : 2 * (hold + run) - t;
+    const float f = (float)g_rmode->efbHeight / 480.0f;
+    GX_SetScissor((u32)x, (u32)(f * (y - 3)), (u32)maxw, (u32)(f * (size + 8)));
+    Text(x - over * u / run, y, size, c, s);
+    GX_SetScissor(0, 0, g_rmode->fbWidth, g_rmode->efbHeight);
+}
 static char g_toast[160];
 static int g_toastT;
 
@@ -721,21 +955,23 @@ static void Rebuild(int keep = -1) {
     for (int i = 0; i < kNumGames; i++) {
         if (g_tab == 1 && kGames[i].cps != 1) continue;
         if (g_tab == 2 && kGames[i].cps != 2) continue;
-        if (g_tab == 3 && !g_fav[i]) continue;
+        if (g_tab == 3 && kGames[i].cps != 3) continue;
+        if (g_tab == 4 && kGames[i].cps != 4) continue;
+        if (g_tab == 5 && !g_fav[i]) continue;
         g_list.push_back(i);
     }
     std::stable_sort(g_list.begin(), g_list.end(), [](int a, int b) { return g_inst[a] > g_inst[b]; });
     g_sel = 0;
     for (size_t k = 0; k < g_list.size(); k++)
         if ((int)g_list[k] == keep) g_sel = (int)k;
-    g_top = std::max(0, std::min(g_sel - 3, (int)g_list.size() - 7));
+    g_top = std::max(0, std::min(g_sel - 3, (int)g_list.size() - kRows));
 }
 static void Toast(const char *s) {
     snprintf(g_toast, sizeof g_toast, "%s", s);
     g_toastT = 600;
 }
 
-static const Col kMint = 0x00d285ff, kPink = 0xff3e8aff, kAmber = 0xffb703ff, kCyan = 0x00b4d8ff, kInk = 0x0b132bff;
+static const Col kMint = 0x00d285ff, kPink = 0xff3e8aff, kAmber = 0xffb703ff, kCyan = 0x00b4d8ff;
 static const Col kAcc[6][2] = {{0x00d285ff, 0xff3e8aff}, {0xffb703ff, 0xef4444ff}, {0x00b4d8ff, 0xffb703ff},
                                {0xa855f7ff, 0x38bdf8ff}, {0x22c55eff, 0xeab308ff}, {0xf97316ff, 0x00d285ff}};
 static const Col *Accent(int game) {
@@ -750,22 +986,6 @@ static void Pill(float x, float y, const char *s, Col fill, Col text, float size
     Text(x + 5, y + 4, size, text, s);
 }
 static float PillW(const char *s, float size = 11) { return TextW(s, size) + 10; }
-
-static const Col kIvT = 0xfbf9f3ff, kIvM = 0xf2ede2ff, kIvB = 0xe3dccdff, kIvBd = 0xc5bdaeff;
-static const Col kGreen = 0x00b86bff, kBlue = 0x0095d9ff, kYel = 0xf5b800ff, kRose = 0xe62e7aff, kDk = 0x181d29ff;
-
-static void Stripes(float x, float y, float w, float h) {
-    const float q = w / 4;
-    Rect(x, y, q, h, kGreen);
-    Rect(x + q, y, q, h, kBlue);
-    Rect(x + 2 * q, y, q, h, kYel);
-    Rect(x + 3 * q, y, q, h, kRose);
-}
-// a moulded white badge / pill with a border
-static void WPill(float x, float y, float w, float h, const char *s, Col fill, Col text, float size = 11) {
-    Panel(x, y, w, h, fill, Mix(fill, 0x000000ff, 25), 0x8e8677ff, 5);
-    TextC(x + w / 2, y + (h - size) / 2 - 1, size, text, s);
-}
 static float WPillW(const char *s, float size = 11) { return TextW(s, size) + 14; }
 
 static int Buttons(const Game &g) {
@@ -775,79 +995,362 @@ static int Buttons(const Game &g) {
     return 2;
 }
 
+// ---- Multi-Palette Theme System (Default 0: Crimson-Violet Core, matching the existing card look)
+struct CabTheme {
+    const char *name;
+    bool light;
+    Col bg0, bg1, shell;
+    Col panel, panelT, panelB;
+    Col sub, subB, div;
+    Col ink, muted, row, rowT;
+    Col act, actText, actSub;
+    Col acc2, acc3;
+};
+static const CabTheme kThemes[kNumThemes] = {
+    // 0: Crimson-Violet Core (Default)
+    {"CRIMSON-VIOLET", false,
+     0x26202eff, 0x110e16ff, 0x15121aff,
+     0x201b27ff, 0x201b27cc, 0x4a2a5cff,
+     0x2b2236ff, 0x683b80ff, 0x3e284dff,
+     0xf3f1e8ff, 0xc2bec6ff, 0x251f2eff, 0xeae7dcff,
+     0xe62e5cff, 0xffffffff, 0xffe4ebff,
+     0xe2e0d4ff, 0x7e389eff},
+    // 1: Tactical Titanium & Amber-Steel
+    {"TACTICAL TITANIUM", true,
+     0xffffffff, 0xe2e7eeff, 0xeaedf2ff,
+     0xf8fafcff, 0xf8fafcd8, 0xcbd3deff,
+     0xe6ebf1ff, 0xbcc6d4ff, 0xced6e2ff,
+     0x0f141cff, 0x4b5565ff, 0xffffffff, 0x141b24ff,
+     0xd95d00ff, 0xffffffff, 0xffedd5ff,
+     0x1d4ed8ff, 0x0f766eff},
+    // 2: Evangelion Unit-01
+    {"EVANGELION 01", false,
+     0x25193dff, 0x100a1cff, 0x140d21ff,
+     0x1f1533ff, 0x1f1533cc, 0x482c75ff,
+     0x2a1d45ff, 0x623e9eff, 0x3e2666ff,
+     0xf3effaff, 0xb9a6dbff, 0x24183bff, 0xebe3f7ff,
+     0x84f527ff, 0x0d1a03ff, 0x1c3607ff,
+     0xff6a13ff, 0xa855f7ff},
+    // 3: Volt Core
+    {"VOLT CORE", false,
+     0x2f3338ff, 0x16181aff, 0x1c1f22ff,
+     0x2a2e33ff, 0x2a2e33cc, 0x4a5058ff,
+     0x363b42ff, 0x5e656eff, 0x434850ff,
+     0xf0f2f4ff, 0xb6bcc4ff, 0x30353bff, 0xe4e7ebff,
+     0xb2e028ff, 0x141905ff, 0x263008ff,
+     0xc7cdd4ff, 0x95bf1dff},
+    // 4: Amethyst Core Dark
+    {"AMETHYST DARK", false,
+     0x1e2432ff, 0x0e1118ff, 0x12151eff,
+     0x1a1f2cff, 0x1a1f2ccc, 0x353f57ff,
+     0x232a3bff, 0x465370ff, 0x2e374dff,
+     0xeef2f6ff, 0xaebad0ff, 0x1e2433ff, 0xe2e8f0ff,
+     0xb86ce0ff, 0x12071aff, 0x291038ff,
+     0x6bb4e6ff, 0xc8b8ebff},
+    // Tactical Obsidian & Ember-Copper (:root default in astro_arcade_wii_multi_system_comp_frontend(4).html)
+    {"TACTICAL OBSIDIAN", false,
+     0x13171eff, 0x07080bff, 0x090b0fff,
+     0x10141bff, 0x10141bcc, 0x242b38ff,
+     0x171c26ff, 0x2c3545ff, 0x232a36ff,
+     0xf1f5f9ff, 0x8b97a8ff, 0x141922ff, 0xe2e8f0ff,
+     0xea580cff, 0xffffffff, 0xffedd5ff,
+     0x38bdf8ff, 0x2dd4bfff},
+    // Pastel Core Light (:root default in pastel_core_rose_berry_mint_jade_warm_ivory.html)
+    {"PASTEL CORE LIGHT", true,
+     0xf4f5ecff, 0xd1d4beff, 0xdcdfc9ff,
+     0xf1f2e8ff, 0xf1f2e8d8, 0xb7bcafff,
+     0xdfe2ceff, 0x9fa496ff, 0xc2c6b8ff,
+     0x362a2eff, 0x5d5155ff, 0xf9faf4ff, 0x3a2e32ff,
+     0xd95f89ff, 0xffffffff, 0xfff0f5ff,
+     0x3ba882ff, 0xe68e80ff},
+    // Pearl Core Dark (.theme-pearl-dark)
+    {"PEARL CORE DARK", false,
+     0x2d3135ff, 0x181a1cff, 0x1e2124ff,
+     0x292c30ff, 0x292c30cc, 0x484d52ff,
+     0x34383dff, 0x5a6066ff, 0x41464bff,
+     0xf1f2e9ff, 0xc6c8baff, 0x2f3338ff, 0xe5e6d8ff,
+     0xeb6e2bff, 0xffffffff, 0xfff4e8ff,
+     0xe5e6d8ff, 0x9da093ff},
+    // Pearl Core Light (.theme-pearl-light)
+    {"PEARL CORE LIGHT", true,
+     0xf3f4ebff, 0xd1d3c2ff, 0xdadcc9ff,
+     0xeff0e6ff, 0xeff0e6d8, 0xb8bbb0ff,
+     0xdcdecbff, 0xa5a89bff, 0xc2c5b8ff,
+     0x2c2f31ff, 0x565b5eff, 0xf8f9f3ff, 0x34383bff,
+     0xeb6e2bff, 0xffffffff, 0xfff4e8ff,
+     0x4e5356ff, 0x797e75ff},
+    // Hex Core Light (.theme-hex-light)
+    {"HEX CORE LIGHT", true,
+     0xf8fafcff, 0xd5dce4ff, 0xdfe5ecff,
+     0xf4f6f9ff, 0xf4f6f9d8, 0xc2cbd6ff,
+     0xe1e6edff, 0xb3bdc9ff, 0xc7d0dbff,
+     0x16191eff, 0x49525eff, 0xffffffff, 0x1b2026ff,
+     0xe86f24ff, 0xffffffff, 0xfff4c2ff,
+     0x7ab317ff, 0x2b3038ff},
+    // Hex Core Dark (.theme-hex-core)
+    {"HEX CORE DARK", false,
+     0x262b32ff, 0x111317ff, 0x15181cff,
+     0x20242aff, 0x20242acc, 0x3d434dff,
+     0x2b3038ff, 0x525a66ff, 0x383e47ff,
+     0xf1f3f5ff, 0xb4bcc6ff, 0x252a31ff, 0xe6e9edff,
+     0xa4d82aff, 0x121706ff, 0x222b0bff,
+     0xe86f24ff, 0xd9dee4ff},
+    // Solar Core (.theme-solar-core)
+    {"SOLAR CORE", false,
+     0x4f181fff, 0x240a0eff, 0x2b0c10ff,
+     0x3e1218ff, 0x3e1218cc, 0x7a1a21ff,
+     0x54171fff, 0x9e222aff, 0x6e181fff,
+     0xfff8ebff, 0xf2cf7eff, 0x47151cff, 0xfdf2dcff,
+     0xcde023ff, 0x240a0eff, 0x47151cff,
+     0xdc6b19ff, 0xdfb21fff},
+    // Nuclear Green (.theme-nuclear-green)
+    {"NUCLEAR GREEN", false,
+     0x0d1a0fff, 0x030704ff, 0x050a06ff,
+     0x09120bff, 0x09120bcc, 0x19381eff,
+     0x0f1f12ff, 0x24522bff, 0x18361cff,
+     0xeaffecff, 0x78b882ff, 0x0c170eff, 0xd6ffd9ff,
+     0x39ff14ff, 0x041205ff, 0x0b2b0dff,
+     0x00f5d4ff, 0xd4ff00ff},
+    // Papaya Dark (.theme-papaya-dark)
+    {"PAPAYA DARK", false,
+     0x22130bff, 0x0d0704ff, 0x110905ff,
+     0x1b0f09ff, 0x1b0f09cc, 0x422515ff,
+     0x26150cff, 0x57311cff, 0x3e2213ff,
+     0xfff4eaff, 0xc99b7cff, 0x21120aff, 0xfce8d8ff,
+     0xff6b22ff, 0x160902ff, 0x3b1704ff,
+     0x2dd4a8ff, 0xffbe3bff},
+    // Papaya Light (.theme-papaya-light)
+    {"PAPAYA LIGHT", true,
+     0xfffcf8ff, 0xf7e4cfff, 0xfdf0e2ff,
+     0xffffffff, 0xffffffd8, 0xf0ccb0ff,
+     0xfcead7ff, 0xe8bd96ff, 0xf0ceb0ff,
+     0x2b1408ff, 0x824d31ff, 0xffffffff, 0x33180aff,
+     0xf26419ff, 0xffffffff, 0xfff3e0ff,
+     0x1e846bff, 0xf6ae2dff},
+    // Multi-Color Neon (.theme-neon-multi)
+    {"NEON MULTI", false,
+     0x10162bff, 0x05070eff, 0x070a14ff,
+     0x0d1224ff, 0x0d1224cc, 0x283259ff,
+     0x141b36ff, 0x384478ff, 0x252f54ff,
+     0xf8fafcff, 0xa5b4fcff, 0x11172eff, 0xeef2ffff,
+     0x00e5ffff, 0x06101cff, 0x092638ff,
+     0xff2aa1ff, 0xffd000ff},
+    // Matcha Inverted (.theme-matcha-inverted)
+    {"MATCHA DARK", false,
+     0x142218ff, 0x070d09ff, 0x09100bff,
+     0x111d15ff, 0x111d15cc, 0x26422eff,
+     0x17271cff, 0x2f5239ff, 0x243e2cff,
+     0xf2fbf4ff, 0x92b89bff, 0x15241aff, 0xe6f6eaff,
+     0x6bc443ff, 0x09140bff, 0x122916ff,
+     0x48b872ff, 0x9be15dff},
+    // Crisp White & Matcha Green Tea (.theme-matcha-white)
+    {"MATCHA WHITE", true,
+     0xffffffff, 0xe8efe8ff, 0xf1f6f1ff,
+     0xffffffff, 0xffffffd8, 0xcde0cdff,
+     0xe7f0e7ff, 0xbcd4bcff, 0xcfe0cfff,
+     0x122115ff, 0x4b694eff, 0xffffffff, 0x162819ff,
+     0x5a9e38ff, 0xffffffff, 0xecfae3ff,
+     0x2e7d4bff, 0x7cb342ff},
+    // Infinity Gene Inverted Rose (.theme-infinity-rose)
+    {"INFINITY ROSE", true,
+     0xffffffff, 0xf5dfebff, 0xfae8f1ff,
+     0xfff7fbff, 0xfff7fbd8, 0xe8bfd6ff,
+     0xf6dfecff, 0xdfa8c7ff, 0xe7bdd4ff,
+     0x1a0613ff, 0x6e3656ff, 0xffffffff, 0x220919ff,
+     0xbe1255ff, 0xffffffff, 0xffd6e6ff,
+     0x9d174dff, 0x7e22ceff},
+    // Infinity Gene Dark (.theme-infinity-dark)
+    {"INFINITY DARK", false,
+     0x1a0d1aff, 0x080409ff, 0x0c060dff,
+     0x140a15ff, 0x140a15cc, 0x382039ff,
+     0x1e1020ff, 0x4a2b4dff, 0x351d37ff,
+     0xf7ecf5ff, 0xb59ab2ff, 0x180c19ff, 0xebdcebff,
+     0xe11d68ff, 0xffffffff, 0xffd6e6ff,
+     0xff85b3ff, 0xa855f7ff},
+    // Locked-In Black Mode (.theme-black)
+    {"BLACK MODE", false,
+     0x181c24ff, 0x0c0e12ff, 0x0f1217ff,
+     0x151921ff, 0x151921cc, 0x272e39ff,
+     0x1c222cff, 0x2d3542ff, 0x262d38ff,
+     0xf1f5f9ff, 0x94a3b8ff, 0x1a2029ff, 0xe2e8f0ff,
+     0x00b4e6ff, 0x06121aff, 0x0b2938ff,
+     0x38bdf8ff, 0x2bc48aff},
+    // Classic Cream Astro City (.theme-cream)
+    {"CLASSIC CREAM", true,
+     0xfaf8f4ff, 0xe4dfd3ff, 0xf1eee6ff,
+     0xf6f4eeff, 0xf6f4eed8, 0xcec8bbff,
+     0xe8e4daff, 0xcbc5b8ff, 0xd4cfc3ff,
+     0x141619ff, 0x585e68ff, 0xffffffd9, 0x141619ff,
+     0x141619ff, 0xffffffff, 0x9ca3afff,
+     0x0284c7ff, 0x2bc48aff}
+};
+static inline const CabTheme &T() { return kThemes[(g_theme >= 0 && g_theme < kNumThemes) ? g_theme : 0]; }
+static const Col kPink2 = 0xff5c85ff;
+static const Col kBtnCyan = 0x00d8f5ff, kBtnPink = 0xff2aa1ff, kBtnYel = 0xffd000ff, kBtnNavy = 0x161e3dff, kBtnNavyB = 0x3d4d8fff;
+
+// ---- flat, theme-harmonized buttons and badges. Roles: 0 primary (A / punch), 1 secondary (X / kick), 2 tertiary (Y, tabs), 3 system (Z, -, select)
+struct BtnStyle { Col top, bot, border, text; };
+static BtnStyle ThemeBtn(int role) {
+    const CabTheme &th = T();
+    Col base = th.act, txt = th.actText, bdr = 0;
+    if (role == 1) {
+        base = th.acc3;
+        const int lum = (int)(((base >> 24) & 255) * 30 + ((base >> 16) & 255) * 59 + ((base >> 8) & 255) * 11) / 100;
+        txt = lum > 150 ? 0x141905ff : 0xffffffff; // (bright accents: dark ink)
+    } else if (role == 2) {
+        base = th.acc2;
+        txt = th.light ? 0xffffffff : 0x12141aff;
+    } else if (role == 3) {
+        return {th.sub, th.sub, th.subB, th.ink};
+    }
+    bdr = th.light ? Mix(base, 0x000000ff, 26) : Mix(base, 0xffffffff, 30);
+    return {base, base, bdr, txt};
+}
+static void FlatBox(float x, float y, float w, float h, float r, Col fill, Col border) {
+    r = std::min(r, std::min(w, h) * 0.5f - 1.0f); // (a corner radius that is half the box leaves no middle piece: its seams show)
+    if (border & 255) {
+        RoundFill(x, y, w, h, r, border, border);
+        RoundFill(x + 2.0f, y + 2.0f, w - 4.0f, h - 4.0f, std::max(1.0f, r - 2.0f), fill, fill);
+    } else {
+        RoundFill(x, y, w, h, r, fill, fill);
+    }
+}
+static void PillB(float x, float y, float w, float h, const char *s, Col fill, Col text, Col border, float size = 11) {
+    const float r = (w <= h + 2.0f) ? std::min(12.0f, h * 0.5f) : (h > 20 ? 6.0f : 4.0f);
+    FlatBox(x, y, w, h, r, fill, border);
+    TextC(x + w / 2, y + (h - size) / 2 - 1, size, text, s);
+}
+static void PillRole(float x, float y, float w, float h, const char *s, int role, float size = 11) {
+    const BtnStyle st = ThemeBtn(role);
+    const float r = (w <= h + 2.0f) ? std::min(12.0f, h * 0.5f) : 6.0f;
+    FlatBox(x, y, w, h, r, st.top, st.border);
+    TextC(x + w / 2, y + (h - size) / 2 - 1, size, st.text, s);
+}
+
+// wii remote battery: 0..4 bars, -1 when no remote is connected on that channel
+static int BatBars(int chan) {
+    u32 type;
+    if (WPAD_Probe(chan, &type) != WPAD_ERR_NONE) return -1;
+    WPADData *d = WPAD_Data(chan);
+    if (!d) return -1;
+    int v = d->battery_level;
+    int pct = v > 100 ? std::min(100, v * 100 / 200) : v;
+    int bars = (pct + 12) / 25;
+    return bars < 0 ? 0 : bars > 4 ? 4 : bars;
+}
+static void DrawBattery(float x, float y, const char *tag, int bars, Col barCol) {
+    const CabTheme &th = T();
+    Text(x, y + 2, 8, bars >= 0 ? th.ink : th.muted, tag);
+    const float bx = x + 15;
+    Panel(bx, y, 22, 12, th.panel, th.panel, th.panelB, 3);
+    for (int i = 0; i < 4; i++) Rect(bx + 2.5f + i * 4.3f, y + 2.5f, 2.8f, 7, (bars >= 0 && i < bars) ? barCol : th.div);
+    Rect(bx + 22, y + 4, 2, 4, th.muted);
+}
+
 static void DrawHeader() {
-    RectV(0, 0, 640, 68, kIvT, kIvB);
-    Rect(0, 60, 640, 1, kIvBd);
-    Stripes(0, 63, 640, 5);
-    Text(22, 17, 28, 0x111111ff, "ASTRO ARCADE");
-    char b[64];
-    snprintf(b, sizeof b, "%d / %d", g_installedCount, kNumGames);
-    Panel(506, 12, 116, 42, kDk, 0x232c40ff, 0x232c40ff, 6);
-    TextC(564, 16, 9, 0x8f9bb3ff, "INSTALLED");
-    TextC(564, 29, 18, kGreen, b);
+    const CabTheme &th = T();
+    // 4-player controller batteries + clock (right side)
+    Panel(308, 18, 204, 30, th.sub, th.sub, th.subB, 7);
+    DrawBattery(315, 27, "P1", BatBars(0), th.act);
+    Rect(359, 25, 1, 14, th.div);
+    DrawBattery(364, 27, "P2", BatBars(1), th.acc2);
+    Rect(408, 25, 1, 14, th.div);
+    DrawBattery(413, 27, "P3", BatBars(2), th.act);
+    Rect(457, 25, 1, 14, th.div);
+    DrawBattery(462, 27, "P4", BatBars(3), th.acc2);
+
+    time_t t = time(nullptr);
+    struct tm *tm = gmtime(&t);
+    int hh = tm ? tm->tm_hour : 12, mm = tm ? tm->tm_min : 0;
+    const bool pm = hh >= 12;
+    hh = hh % 12 ? hh % 12 : 12;
+    char ck[16];
+    snprintf(ck, sizeof ck, "%02d:%02d", hh, mm);
+    Panel(518, 18, 102, 30, th.sub, th.sub, th.subB, 7);
+    {   // the time and AM/PM as one group, centred in the box (the digits are not all as wide, and the group sat to the left)
+        const char *ap = pm ? "PM" : "AM";
+        const float cw = TextW(ck, 14), aw = TextW(ap, 9), gap = 5;
+        const float x0 = 518 + (102 - (cw + gap + aw)) / 2;
+        Text(x0, 23, 14, th.ink, ck);
+        Text(x0 + cw + gap, 26, 9, th.act, ap);
+    }
 }
 
 static void DrawTabs() {
-    static const char *names[4] = {"ALL", "CPS1", "CPS2", "FAV"};
-    // the list's ivory panel
-    Panel(15, 78, 274, 324, kIvT, kIvM, kIvBd, 10);
-    WPill(23, 86, 20, 22, Psx() ? "L1" : g_device == 3 ? "C" : "L", 0xffffffff, kDk, 11);
-    WPill(261, 86, 20, 22, Psx() ? "R1" : g_device == 3 ? "F" : "R", 0xffffffff, kDk, 11);
-    float x = 46;
-    for (int i = 0; i < 4; i++) {
-        const bool on = i == g_tab;
-        Panel(x, 86, 50, 22, on ? kDk : 0xe5dfd2ff, on ? kDk : 0xe5dfd2ff, on ? kDk : 0xbfb7a7ff, 5);
-        TextC(x + 25, 91, 11, on ? 0xffffffff : 0x485060ff, names[i]);
-        x += 53;
+    const CabTheme &th = T();
+    static const char *names[kTabs] = {"ALL", "CPS1", "CPS2", "KONAMI", "SEGA", "FAV"};
+    Panel(15, 41, 274, 361, th.panelT, th.panelT, th.panelB, 10);
+    // the tabs share the whole row, each as wide as its name
+    const float room = 258, gap = 3;
+    float pad = 9;
+    float fs = 10, total = 0, tw[kTabs];
+    for (int pass = 0; pass < 3; pass++) {
+        total = gap * (kTabs - 1);
+        for (int i = 0; i < kTabs; i++) { tw[i] = TextW(names[i], fs) + 2 * pad; total += tw[i]; }
+        if (total <= room) break;
+        if (pass == 0) fs = 9; else pad = 5;
     }
-    Rect(23, 113, 258, 2, 0xd5cebfff);
+    float x = 23 + (room - std::min(total, room)) / 2;
+    for (int i = 0; i < kTabs; i++) {
+        const bool on = i == g_tab;
+        Panel(x, 49, tw[i], 22, on ? th.act : th.sub, on ? th.act : th.sub, on ? th.act : th.subB, 5);
+        TextC(x + tw[i] / 2, 49 + (22 - fs) / 2 - 1, fs, on ? th.actText : th.muted, names[i]);
+        x += tw[i] + gap;
+    }
+    Rect(23, 76, 258, 2, th.div);
     char b[24];
     snprintf(b, sizeof b, "%02d/%02d", g_list.empty() ? 0 : g_sel + 1, (int)g_list.size());
-    TextR(281, 386, 10, 0x6b7385ff, b);
+    TextR(281, 386, 10, th.muted, b);
 }
 
 static void DrawList() {
-    const float x = 23, y0 = 119, w = 250, rh = 37;
+    const CabTheme &th = T();
+    const float x = 23, y0 = 82, w = 250, rh = 37;
     if (g_list.empty()) {
-        TextC(x + w / 2, y0 + 60, 13, 0x485060ff, "NO FAVOURITES YET");
-        TextC(x + w / 2, y0 + 80, 11, 0x6b7385ff, "PRESS Y ON A GAME");
+        TextC(x + w / 2, y0 + 60, 13, th.rowT, "NO FAVOURITES YET");
+        TextC(x + w / 2, y0 + 80, 11, th.muted, "PRESS Y ON A GAME");
         return;
     }
-    for (int r = 0; r < 7; r++) {
+    for (int r = 0; r < kRows; r++) {
         const int k = g_top + r;
         if (k >= (int)g_list.size()) break;
         const int gi = g_list[k];
         const Game &g = kGames[gi];
         const bool on = k == g_sel;
         const float y = y0 + r * rh;
-        if (on) Panel(x, y, w, rh - 3, 0x121826ff, 0x1d273dff, kGreen, 6);
-        else Panel(x, y, w, rh - 3, 0xfaf7efff, 0xefeadfff, 0xd5cebfff, 6);
-        if (on) Text(x + 6, y + 8, 12, kGreen, ">");
-        const Col nameC = !g_inst[gi] ? (on ? 0x8f9bb3ff : 0x9a9486ff) : on ? 0xffffffff : 0x1e2433ff;
-        Text(x + 18, y + 4, 13, nameC, Fit(g.name, 13, w - 88).c_str());
+        if (on) Shadow(x + 3, y, w - 3, rh - 3, 0.55f, Alpha(th.act, 0x90)); // the selected row glows
+        if (on) Panel(x + 3, y, w - 3, rh - 3, th.act, Mix(th.act, 0x000000ff, 30), 0xffedd599, 6);
+        else Panel(x, y, w, rh - 3, th.row, th.row, th.panelB, 6);
+        const float tx = on ? x + 9 : x + 6;
+        const Col nameC = !g_inst[gi] ? (on ? Alpha(th.actText, 0x99) : th.muted) : on ? th.actText : th.rowT;
+        if (on) TextSlide(tx, y + 4, 13, nameC, g.name, w - 88);
+        else Text(tx, y + 4, 13, nameC, Fit(g.name, 13, w - 88).c_str());
         char sub[64];
         snprintf(sub, sizeof sub, "%s  %s", g.year ? std::to_string(g.year).c_str() : "----", g.genre);
-        Text(x + 18, y + 19, 9, on ? 0x93c5fdff : 0x6b7385ff, Fit(sub, 9, w - 88).c_str());
-        const char *sys = g.cps == 1 ? "CPS1" : "CPS2";
+        Text(tx, y + 19, 9, on ? th.actSub : th.muted, Fit(sub, 9, w - 88).c_str());
+        const char *sys = g.cps == 1 ? "CPS1" : g.cps == 3 ? "KONAMI" : g.cps == 4 ? "SEGA" : "CPS2";
         const float pw = PillW(sys, 9);
-        Col pf, pt;
-        if (g.cps == 1) { pf = on ? kBlue : 0xd8effaff; pt = on ? 0xffffffff : 0x005b87ff; }
-        else { pf = on ? kGreen : 0xd6f5e6ff; pt = on ? 0x071710ff : 0x00663bff; }
-        Pill(x + w - pw - 6, y + 4, sys, pf, pt, 9);
-        if (g_fav[gi]) Text(x + w - pw - 20, y + 5, 14, kYel, "*");
-        Rect(x + w - 14, y + 21, 7, 7, g_inst[gi] ? kGreen : (on ? 0x475569ff : 0xc5bdaeff));
+        Col pf, pt, pb;
+        if (on) { pf = 0x1b1721ff; pt = 0xf3f1e8ff; pb = 0xffffff66; }
+        else if (g.cps == 1) { pf = th.sub; pt = th.ink; pb = th.subB; }
+        else { pf = Mix(th.sub, th.acc2, 42); pt = th.acc2; pb = Alpha(th.acc2, 0x77); }
+        Panel(x + w - pw - 6, y + 4, pw, 17, pf, pf, pb, 3);
+        Text(x + w - pw - 1, y + 8, 9, pt, sys);
+        if (g_fav[gi]) Text(x + w - pw - 20, y + 5, 14, kBtnYel, "*");
+        Rect(x + w - 14, y + 23, 7, 7, g_inst[gi] ? (on ? th.actText : th.act) : (on ? Alpha(th.actText, 0x44) : th.div));
     }
-    if ((int)g_list.size() > 7) {
-        const float th = rh * 7 * 7.0f / g_list.size();
-        const float ty = y0 + (rh * 7 - th) * g_top / (g_list.size() - 7);
-        Rect(x + w + 3, ty, 4, th, 0x9f9787ff);
+    if ((int)g_list.size() > kRows) {
+        const float thH = rh * kRows * (float)kRows / g_list.size();
+        const float ty = y0 + (rh * kRows - thH) * g_top / (g_list.size() - kRows);
+        Rect(x + w + 3, ty, 4, thH, th.subB);
     }
 }
 
 static void DrawScreenBox(int gi) {
-    const float x = 304, y = 82, w = 317, h = 162;
+    const CabTheme &th = T();
+    const float x = 304, y = 70, w = 317, h = 174;
     const Col *ac = Accent(gi);
-    Panel(x - 4, y - 4, w + 8, h + 8, 0x161e31ff, 0x090d16ff, 0x232c40ff, 10);
+    Panel(x - 4, y - 4, w + 8, h + 8, th.panelT, Alpha(th.shell, 0xcc), th.panelB, 10);
     Rect(x, y, w, h, 0x000000ff);
     if (g_shots > 0) {
         const int phase = (g_frame / 200) % g_shots;
@@ -858,7 +1361,7 @@ static void DrawScreenBox(int gi) {
         RectV(x, y, w, h, Mix(0x000000ff, ac[0], 50), Mix(0x000000ff, ac[1], 40));
         TextC(x + w / 2, y + h / 2 - 20, 22, 0xffffffdd, Fit(kGames[gi].name, 22, w - 20).c_str());
         char b[96];
-        snprintf(b, sizeof b, "ADD ART: sd:/cps2/art/%s/", kGames[gi].id);
+        snprintf(b, sizeof b, "ADD ART: %s/art/%s/", g_home, kGames[gi].id);
         TextC(x + w / 2, y + h / 2 + 10, 10, 0xffffff99, b);
     }
     if (g_logo.buf) {
@@ -867,121 +1370,124 @@ static void DrawScreenBox(int gi) {
         Image(g_logo, x + 8, y + h - g_logo.h * s - 4, g_logo.w * s, g_logo.h * s);
     }
     const Game &g = kGames[gi];
-    Pill(x + 6, y + 6, g.cps == 1 ? "CPS-1" : "CPS-2", 0x000000b0, kGreen, 10);
+    Pill(x + 6, y + 6, g.cps == 1 ? "CPS-1" : g.cps == 3 ? "KONAMI" : g.cps == 4 ? "SEGA" : "CPS-2", th.act, th.actText, 10);
     char b[48];
     snprintf(b, sizeof b, "%s  %sP", g.year ? std::to_string(g.year).c_str() : "----", g.players);
     const float bw = PillW(b, 10);
-    Pill(x + w - bw - 6, y + 6, b, 0x000000b0, 0xf9a8d4ff, 10);
+    Pill(x + w - bw - 6, y + 6, b, 0x000000b0, 0xf3f1e8ff, 10);
     if (!g_inst[gi]) Pill(x + w - 98, y + h - 24, "NOT INSTALLED", 0xb91c1cff, 0xffffffff, 10);
 }
 
-static void Dot(float x, float y, const char *s, Col c, Col t) {
-    Panel(x, y, 24, 24, c, c, 0xffffffff, 10);
-    TextC(x + 12, y + 7, 9, t, s);
+static void Dot(float x, float y, const char *s, int role) {
+    const BtnStyle st = ThemeBtn(role);
+    FlatBox(x + 1, y + 1, 22, 22, 11, st.top, st.border);
+    TextC(x + 12, y + 7, 9, st.text, s);
 }
 static void DrawCard(int gi) {
+    const CabTheme &th = T();
     const float x = 300, y = 254, w = 325, h = 148;
     const Game &g = kGames[gi];
-    Panel(x, y, w, h, 0xfcfaf5ff, 0xefe9dcff, kIvBd, 8);
-    Text(x + 12, y + 9, 13, 0x111111ff, Fit(g.name, 13, w - 130).c_str());
-    WPill(x + w - 108, y + 7, 98, 18, "INST. CARD", kRose, 0xffffffff, 9);
-    Rect(x + 10, y + 29, w - 20, 2, kDk);
+    Panel(x, y, w, h, th.panelT, th.panelT, th.panelB, 8);
+    Text(x + 12, y + 9, 13, th.ink, Fit(g.name, 13, w - 130).c_str());
+    PillB(x + w - 108, y + 7, 98, 18, "INST. CARD", th.acc2, th.light ? 0xffffffff : 0x1c1a03ff, 0, 9);
+    Rect(x + 10, y + 29, w - 20, 2, th.div);
     char b[48];
-    snprintf(b, sizeof b, "%s  *  CPS%d  *  %sP", g.year ? std::to_string(g.year).c_str() : "----", g.cps, g.players);
-    Text(x + 12, y + 35, 9, 0x525b6eff, b);
-    // the button diagram
+    snprintf(b, sizeof b, "%s  *  %s  *  %sP", g.year ? std::to_string(g.year).c_str() : "----", g.cps == 3 ? "KONAMI" : g.cps == 4 ? "SEGA" : g.cps == 1 ? "CPS1" : "CPS2", g.players);
+    Text(x + 12, y + 35, 9, th.muted, b);
     const int nb = Buttons(g);
     const float dx = x + 10, dy = y + 54;
-    Panel(dx, dy, nb == 6 ? 100 : 78, nb == 6 ? 66 : 66, 0xe2dacbff, 0xd9d0bfff, 0xbfb6a4ff, 6);
+    Panel(dx, dy, nb == 6 ? 100 : 78, 66, th.sub, th.sub, th.subB, 6);
     if (nb == 6) {
-        Dot(dx + 8, dy + 8, "LP", kGreen, 0x051b11ff); Dot(dx + 38, dy + 8, "MP", kGreen, 0x051b11ff); Dot(dx + 68, dy + 8, "HP", kGreen, 0x051b11ff);
-        Dot(dx + 8, dy + 34, "LK", kRose, 0xffffffff); Dot(dx + 38, dy + 34, "MK", kRose, 0xffffffff); Dot(dx + 68, dy + 34, "HK", kRose, 0xffffffff);
+        Dot(dx + 8, dy + 8, "LP", 0); Dot(dx + 38, dy + 8, "MP", 0); Dot(dx + 68, dy + 8, "HP", 0);
+        Dot(dx + 8, dy + 34, "LK", 1); Dot(dx + 38, dy + 34, "MK", 1); Dot(dx + 68, dy + 34, "HK", 1);
     } else if (nb == 4) {
-        Dot(dx + 10, dy + 8, "A", kGreen, 0x051b11ff); Dot(dx + 42, dy + 8, "W", kBlue, 0xffffffff);
-        Dot(dx + 10, dy + 34, "B", kYel, 0x1f1600ff); Dot(dx + 42, dy + 34, "S", kRose, 0xffffffff);
+        Dot(dx + 10, dy + 8, "A", 0); Dot(dx + 42, dy + 8, "W", 1);
+        Dot(dx + 10, dy + 34, "B", 2); Dot(dx + 42, dy + 34, "S", 3);
     } else if (nb == 3) {
-        Dot(dx + 4, dy + 21, "P", kGreen, 0x051b11ff); Dot(dx + 28, dy + 21, "K", kRose, 0xffffffff); Dot(dx + 52, dy + 21, "S", kYel, 0x1f1600ff);
+        Dot(dx + 4, dy + 21, "P", 0); Dot(dx + 28, dy + 21, "K", 1); Dot(dx + 52, dy + 21, "S", 2);
     } else {
-        Dot(dx + 10, dy + 21, "1", kGreen, 0x051b11ff); Dot(dx + 42, dy + 21, "2", kRose, 0xffffffff);
+        Dot(dx + 10, dy + 21, "1", 0); Dot(dx + 42, dy + 21, "2", 1);
     }
-    // the signature moves
     const float mx = nb == 6 ? x + 118 : x + 96;
     const float mw = x + w - 10 - mx;
     for (int i = 0; i < g.nmoves && i < 4; i++) {
         const float my = y + 54 + i * 21;
-        Panel(mx, my, mw, 19, 0xf8f5ecff, 0xf3efe4ff, 0xd4ccbcff, 4);
-        Text(mx + 6, my + 4, 10, 0x1e2433ff, Fit(g.moves[i].name, 10, mw * 0.5f).c_str());
-        TextR(mx + mw - 6, my + 5, 9, 0xb81d5bff, Fit(g.moves[i].input, 9, mw * 0.5f - 8).c_str());
+        Panel(mx, my, mw, 19, th.row, th.row, th.div, 4);
+        Text(mx + 6, my + 4, 10, th.rowT, Fit(g.moves[i].name, 10, mw * 0.5f).c_str());
+        TextR(mx + mw - 6, my + 5, 9, th.light ? th.act : kPink2, Fit(g.moves[i].input, 9, mw * 0.5f - 8).c_str());
     }
-    if (!g.nmoves) Text(mx + 6, y + 70, 10, 0x6b7385ff, H("Press {x} for the game's details"));
+    if (!g.nmoves) Text(mx + 6, y + 70, 10, th.muted, H("Press {x} for the game's details"));
 }
 
-static void PromptPill(float &x, float y, const char *btn, const char *what, Col fill, Col text) {
-    const float pw = WPillW(btn, 11) < 26 ? 26 : WPillW(btn, 11);
-    WPill(x, y, pw, 20, btn, fill, text, 11);
-    x += pw + 5;
-    Text(x, y + 4, 11, 0x252c3dff, what);
-    x += TextW(what, 11) + 14;
+static void PromptPill(float &x, float y, const char *btn, const char *what, int role) {
+    const CabTheme &th = T();
+    const bool single = strlen(btn) == 1;
+    const float pw = single ? 22.0f : std::max(28.0f, WPillW(btn, 10));
+    PillRole(x, y - 1, pw, 22, btn, role, 10);
+    x += pw + 6;
+    Text(x, y + 4, 11, th.rowT, what);
+    x += TextW(what, 11) + 13;
 }
 static void DrawFooter() {
-    RectV(0, 408, 640, 72, kIvM, kIvB);
-    Rect(0, 408, 640, 2, kIvBd);
-    float x = 18;
-    const float y = 424;
+    const CabTheme &th = T();
+    Panel(10, 430, 620, 32, th.panelT, th.panelT, th.panelB, 8);
+    float x = 22;
+    const float y = 436;
     if (g_device == 2) {
-        PromptPill(x, y, "A/2", "START", kGreen, 0x041c11ff);
-        PromptPill(x, y, "1", "MOVES", kRose, 0xffffffff);
-        PromptPill(x, y, "+", "TAB", 0xffffffff, kDk);
-        PromptPill(x, y, "-", "OPTIONS", 0xffffffff, kDk);
+        PromptPill(x, y, "A/2", "START", 0);
+        PromptPill(x, y, "1", "MOVES", 1);
+        PromptPill(x, y, "+", "TAB", 2);
+        PromptPill(x, y, "-", "OPTIONS", 3);
     } else if (Psx()) {
-        PromptPill(x, y, "CIRCLE", "START", kGreen, 0x041c11ff);
-        PromptPill(x, y, "SQUARE", "MOVES", kRose, 0xffffffff);
-        PromptPill(x, y, "TRIANGLE", "FAV", 0xffffffff, kDk);
-        PromptPill(x, y, "L1/R1", "TAB", 0xffffffff, kDk);
-        PromptPill(x, y, "SELECT", "OPTIONS", 0xffffffff, kDk);
+        PromptPill(x, y, "CIRCLE", "START", 0);
+        PromptPill(x, y, "SQUARE", "MOVES", 1);
+        PromptPill(x, y, "TRIANGLE", "FAV", 2);
+        PromptPill(x, y, "L1/R1", "TAB", 2);
+        PromptPill(x, y, "SELECT", "OPTIONS", 3);
     } else if (g_device == 3) {
-        PromptPill(x, y, "E", "START", kGreen, 0x041c11ff);
-        PromptPill(x, y, "A", "MOVES", kRose, 0xffffffff);
-        PromptPill(x, y, "B", "FAV", 0xffffffff, kDk);
-        PromptPill(x, y, "C/F", "TAB", 0xffffffff, kDk);
-        PromptPill(x, y, "CREDIT", "OPTIONS", 0xffffffff, kDk);
+        PromptPill(x, y, "E", "START", 0);
+        PromptPill(x, y, "A", "MOVES", 1);
+        PromptPill(x, y, "B", "FAV", 2);
+        PromptPill(x, y, "C/F", "TAB", 2);
+        PromptPill(x, y, "CREDIT", "OPTIONS", 3);
     } else {
-        PromptPill(x, y, "A", "START", kGreen, 0x041c11ff);
-        PromptPill(x, y, "X", "MOVES", kRose, 0xffffffff);
-        PromptPill(x, y, "Y", "FAV", 0xffffffff, kDk);
-        PromptPill(x, y, "L/R", "TAB", 0xffffffff, kDk);
-        PromptPill(x, y, g_device == 1 ? "-" : "Z", "OPTIONS", 0xffffffff, kDk);
+        PromptPill(x, y, "A", "START", 0);
+        PromptPill(x, y, "X", "MOVES", 1);
+        PromptPill(x, y, "Y", "FAV", 2);
+        PromptPill(x, y, "L/R", "TAB", 2);
+        PromptPill(x, y, g_device == 1 ? "-" : "Z", "OPTIONS", 3);
     }
     const char *vm = g_video == 0 ? "480i" : g_video == 1 ? "240p" : "480p";
-    WPill(576, y, 48, 20, vm, 0xffffffff, 0x00663bff, 11);
+    PillB(572, y, 48, 20, vm, th.sub, th.ink, th.subB, 11);
 }
 
 static void DrawMoves(int gi) {
+    const CabTheme &th = T();
     const Game &g = kGames[gi];
-    Rect(0, 0, 640, 480, 0x000000c8);
-    Panel(110, 84, 420, 300, 0x0f172aff, 0x0b1020ff, kPink, 8);
-    Pill(124, 96, g.cps == 1 ? "CPS-1 HARDWARE" : "CPS-2 HARDWARE", 0x500724ff, 0xf9a8d4ff, 10);
+    Dim(th.light ? 0x0f141cc0 : 0x000000c8);
+    Panel(110, 84, 420, 300, th.panel, Mix(th.panel, th.shell, 128), th.act, 8);
+    Pill(124, 96, g.cps == 1 ? "CPS-1 HARDWARE" : g.cps == 3 ? "KONAMI HARDWARE" : g.cps == 4 ? "SEGA MULTI 32 HARDWARE" : "CPS-2 HARDWARE", th.act, th.actText, 10);
     char b[96];
     snprintf(b, sizeof b, "%s  (%s)", g.name, g.year ? std::to_string(g.year).c_str() : "----");
-    Text(124, 116, 18, 0xffffffff, Fit(b, 18, 392).c_str());
-    Text(124, 140, 10, 0x94a3b8ff, g.cps == 1 ? "68000  *  YM2151 + OKI MSM6295" : "68000 @ 16MHz  *  Z80 + QSound");
-    float y = Wrap(124, 160, 392, 12, 16, 0xcbd5e1ff, g.desc, 4) + 6;
-    Text(124, y, 11, kMint, "SIGNATURE COMMANDS");
+    Text(124, 116, 18, th.ink, Fit(b, 18, 392).c_str());
+    Text(124, 140, 10, th.muted, g.cps == 1 ? "68000  *  YM2151 + OKI MSM6295" : g.cps == 3 ? "053248 CPU  *  Z80 + YM2151 + K053260" : g.cps == 4 ? "NEC V70  *  Z80 + YM3438 + MultiPCM" : "68000 @ 16MHz  *  Z80 + QSound");
+    float y = Wrap(124, 160, 392, 12, 16, th.rowT, g.desc, 4) + 6;
+    Text(124, y, 11, th.act, "SIGNATURE COMMANDS");
     y += 20;
     for (int i = 0; i < g.nmoves; i++) {
-        Rect(124, y - 2, 392, 20, i % 2 ? 0x111827ff : 0x0b1220ff);
-        Text(130, y + 1, 12, 0xe2e8f0ff, Fit(g.moves[i].name, 12, 200).c_str());
-        TextR(510, y + 1, 11, kMint, Fit(g.moves[i].input, 11, 170).c_str());
+        Rect(124, y - 2, 392, 20, i % 2 ? th.row : th.sub);
+        Text(130, y + 1, 12, th.rowT, Fit(g.moves[i].name, 12, 200).c_str());
+        TextR(510, y + 1, 11, th.act, Fit(g.moves[i].input, 11, 170).c_str());
         y += 22;
     }
-    TextC(320, 362, 10, 0x64748bff, H("{b}: BACK"));
+    TextC(320, 362, 10, th.muted, H("{b}: BACK"));
 }
 
 static int g_rot; // the open game's screen: 0 normal, 1 rotated right, 2 rotated left (sd:/cps2/<rom set>.rot)
 static const char *kRotNames[3] = {"NORMAL", "ROTATE RIGHT", "ROTATE LEFT"};
 static void LoadRot(const Game &g) {
     char path[128];
-    snprintf(path, sizeof path, HOME "/%s.rot", g.romset);
+    snprintf(path, sizeof path, HP("/%s.rot"), g.romset);
     int v;
     g_rot = 0;
     if (FILE *f = fopen(path, "r")) {
@@ -991,7 +1497,7 @@ static void LoadRot(const Game &g) {
 }
 static void SaveRot(const Game &g) {
     char path[128];
-    snprintf(path, sizeof path, HOME "/%s.rot", g.romset);
+    snprintf(path, sizeof path, HP("/%s.rot"), g.romset);
     if (FILE *f = fopen(path, "w")) {
         fprintf(f, "%d\n", g_rot);
         fclose(f);
@@ -1020,7 +1526,7 @@ static void ScanUsb() {
     snprintf(b, sizeof b, "USB scan: result %d, %d device(s)", (int)r, (int)cnt);
     Log(b);
     g_usbCnt = cnt;
-    snprintf(g_usbInfo, sizeof g_usbInfo, "USB: %d DEVICE(S)", (int)cnt);
+    snprintf(g_usbInfo, sizeof b, "USB: %d DEVICE(S)", (int)cnt);
     for (int i = 0; i < cnt && i < 8; i++) {
         snprintf(b, sizeof b, "USB device %d: vid %04X pid %04X", i, g_usbList[i].vid, g_usbList[i].pid);
         Log(b);
@@ -1034,7 +1540,7 @@ struct Slot { int kind, idx; }; // kind 0 none, 1 GameCube pad (port idx), 2 Cla
 static Slot g_slot[4];
 static void LoadAssign() {
     for (auto &x : g_slot) x = {0, 0};
-    if (FILE *f = fopen(HOME "/players.cfg", "r")) {
+    if (FILE *f = fopen(HP("/players.cfg"), "r")) {
         char line[64];
         while (fgets(line, sizeof line, f)) {
             int n = 0, idx = 0;
@@ -1042,7 +1548,7 @@ static void LoadAssign() {
             if (sscanf(line, "p%d = %2s%d", &n, kind, &idx) == 3 && n >= 1 && n <= 4) {
                 if (!strcmp(kind, "gc")) g_slot[n - 1] = {1, idx};
                 if (!strcmp(kind, "cl")) g_slot[n - 1] = {2, idx};
-                if (!strcmp(kind, "as")) g_slot[n - 1] = {3, 0};
+                if (!strcmp(kind, "as")) g_slot[n - 1] = {3, idx > 0 && idx < astropad::kPads ? idx : 0};
             }
         }
         fclose(f);
@@ -1051,12 +1557,12 @@ static void LoadAssign() {
 static void SaveAssign() {
     bool any = false;
     for (auto &x : g_slot) any |= x.kind != 0;
-    if (!any) { remove(HOME "/players.cfg"); return; } // nothing assigned: the games use their default order
-    if (FILE *f = fopen(HOME "/players.cfg", "w")) {
+    if (!any) { remove(HP("/players.cfg")); return; } // nothing assigned: the games use their default order
+    if (FILE *f = fopen(HP("/players.cfg"), "w")) {
         for (int i = 0; i < 4; i++) {
             if (g_slot[i].kind == 1) fprintf(f, "p%d = gc%d\n", i + 1, g_slot[i].idx);
             else if (g_slot[i].kind == 2) fprintf(f, "p%d = cl%d\n", i + 1, g_slot[i].idx);
-            else if (g_slot[i].kind == 3) fprintf(f, "p%d = as0\n", i + 1);
+            else if (g_slot[i].kind == 3) fprintf(f, "p%d = as%d\n", i + 1, g_slot[i].idx);
             else fprintf(f, "p%d = none\n", i + 1);
         }
         fclose(f);
@@ -1071,7 +1577,8 @@ static void AssignStep() {
     int next = -1;
     for (int i = 0; i < 4; i++) if (!g_slot[i].kind) { next = i; break; }
     if (next < 0) return;
-    if ((astropad::Bits() & (astropad::kB6 | astropad::kB3)) == (astropad::kB6 | astropad::kB3) && !Assigned(3, 0)) { g_slot[next] = {3, 0}; Sfx(5); return; }
+    for (int a = 0; a < astropad::kPads; a++)
+        if ((astropad::Bits(a) & (astropad::kB6 | astropad::kB3)) == (astropad::kB6 | astropad::kB3) && !Assigned(3, a)) { g_slot[next] = {3, a}; Sfx(5); return; }
     for (int c = 0; c < 4; c++) {
         if (PAD_ButtonsHeld(c) & PAD_TRIGGER_L && PAD_ButtonsHeld(c) & PAD_TRIGGER_R && !Assigned(1, c)) { g_slot[next] = {1, c}; Sfx(5); return; }
         u32 type;
@@ -1082,29 +1589,30 @@ static void AssignStep() {
     }
 }
 static void DrawAssign() {
-    Rect(0, 0, 640, 480, 0x000000e0);
-    Panel(90, 70, 460, 340, kIvT, kIvM, kIvBd, 10);
-    Text(106, 82, 16, kDk, "CONTROLLER ORDER");
-    Text(106, 104, 10, 0x555e70ff, "PRESS L+R (ZL+ZR CLASSIC, BUTTONS C+F ASTRO PAD) ON EACH CONTROLLER, PLAYER 1 FIRST");
+    const CabTheme &th = T();
+    Dim(th.light ? 0x0f141cd8 : 0x000000e0);
+    Panel(90, 70, 460, 340, th.panel, Mix(th.panel, th.shell, 128), th.panelB, 10);
+    Text(106, 82, 16, th.ink, "CONTROLLER ORDER");
+    Text(106, 104, 10, th.muted, "PRESS L+R (ZL+ZR CLASSIC, BUTTONS C+F ASTRO PAD) ON EACH CONTROLLER, PLAYER 1 FIRST");
     int next = -1;
     for (int i = 0; i < 4; i++) if (!g_slot[i].kind) { next = i; break; }
     for (int i = 0; i < 4; i++) {
         const float y = 130 + i * 50;
         const bool on = i == next;
-        Panel(106, y, 428, 42, on ? 0x121826ff : 0xfaf7efff, on ? 0x1d273dff : 0xefeadfff, on ? kGreen : 0xd5cebfff, 8);
+        Panel(106, y, 428, 42, on ? th.act : th.row, on ? Mix(th.act, 0x000000ff, 28) : th.sub, on ? th.act : th.subB, 8);
         char b[32];
         snprintf(b, sizeof b, "PLAYER %d", i + 1);
-        Text(122, y + 13, 15, on ? 0xffffffff : kDk, b);
+        Text(122, y + 13, 15, on ? th.actText : th.ink, b);
         const char *v;
         char t[40];
         if (g_slot[i].kind == 1) { snprintf(t, sizeof t, "GAMECUBE PAD %d", g_slot[i].idx + 1); v = t; }
         else if (g_slot[i].kind == 2) { snprintf(t, sizeof t, "CLASSIC CONTROLLER %d", g_slot[i].idx + 1); v = t; }
-        else if (g_slot[i].kind == 3) { snprintf(t, sizeof t, astropad::g_kind == 5 ? "PS1/PS2 PAD" : astropad::g_kind ? "USB PAD" : "ASTRO CITY PAD"); v = t; }
+        else if (g_slot[i].kind == 3) { snprintf(t, sizeof t, astropad::g_pad[g_slot[i].idx].kind == 5 ? "PS1/PS2 PAD" : astropad::g_pad[g_slot[i].idx].kind ? "USB PAD %d" : "ASTRO CITY PAD %d", g_slot[i].idx + 1); v = t; }
         else v = on ? "PRESS L+R..." : "EMPTY";
-        TextR(520, y + 14, 13, g_slot[i].kind ? (on ? kMint : 0x00663bff) : (on ? kAmber : 0x6b7385ff), v);
+        TextR(520, y + 14, 13, g_slot[i].kind ? (on ? th.actText : th.act) : (on ? th.actSub : th.muted), v);
     }
-    Text(106, 342, 10, 0x555e70ff, "NOTHING ASSIGNED: THE GAMES USE THE DEFAULT ORDER (CLASSIC FIRST, THEN GAMECUBE).");
-    Text(106, 386, 10, 0x555e70ff, H("{y}: CLEAR ALL    {x}: PAD TEST    {a} / {b}: SAVE AND BACK"));
+    Text(106, 342, 10, th.muted, "NOTHING ASSIGNED: THE GAMES USE THE DEFAULT ORDER (CLASSIC FIRST, THEN GAMECUBE).");
+    Text(106, 386, 10, th.muted, H("{y}: CLEAR ALL    {x}: PAD TEST    {a} / {b}: SAVE AND BACK"));
 }
 // the Astro City pad (USB 0CA3:0027): see astropad.h
 static char g_padMsg[80] = "NOT OPENED";
@@ -1114,27 +1622,28 @@ static void PadPoll() {
     else snprintf(g_padMsg, sizeof g_padMsg, "PAD OPEN: %d REPORTS", (int)astropad::g_reports);
 }
 static void DrawPadTest() {
-    Rect(0, 0, 640, 480, 0x000000e0);
-    Panel(90, 70, 460, 340, kIvT, kIvM, kIvBd, 10);
-    Text(106, 82, 16, kDk, "PAD TEST");
-    Text(106, 104, 10, 0x555e70ff, "ASTRO CITY PAD (USB 0CA3:0027). PRESS BUTTONS TO SEE THEM.");
-    Text(106, 130, 12, 0x252c3dff, g_padMsg);
+    const CabTheme &th = T();
+    Dim(th.light ? 0x0f141cd8 : 0x000000e0);
+    Panel(90, 70, 460, 340, th.panel, Mix(th.panel, th.shell, 128), th.panelB, 10);
+    Text(106, 82, 16, th.ink, "PAD TEST");
+    Text(106, 104, 10, th.muted, "ASTRO CITY PAD (USB 0CA3:0027). PRESS BUTTONS TO SEE THEM.");
+    Text(106, 130, 12, th.rowT, g_padMsg);
     char b[100], t[8];
     strcpy(b, "REPORT:");
     for (int i = 0; i < 8; i++) { snprintf(t, sizeof t, " %02X", astropad::g_raw[i]); strcat(b, t); }
-    Text(106, 160, 16, kDk, b);
+    Text(106, 160, 16, th.ink, b);
     const unsigned v = astropad::Bits();
     snprintf(b, sizeof b, "%s%s%s%s  %s%s%s%s%s%s  %s%s", v & astropad::kUp ? "UP " : "", v & astropad::kDown ? "DOWN " : "", v & astropad::kLeft ? "LEFT " : "", v & astropad::kRight ? "RIGHT " : "",
              astropad::g_kind == 5 ? (v & astropad::kB4 ? "SQ " : "") : v & astropad::kB4 ? "A " : "", astropad::g_kind == 5 ? (v & astropad::kB5 ? "TRI " : "") : v & astropad::kB5 ? "B " : "", astropad::g_kind == 5 ? (v & astropad::kB6 ? "L1 " : "") : v & astropad::kB6 ? "C " : "",
              astropad::g_kind == 5 ? (v & astropad::kB1 ? "X " : "") : v & astropad::kB1 ? "D " : "", astropad::g_kind == 5 ? (v & astropad::kB2 ? "O " : "") : v & astropad::kB2 ? "E " : "", astropad::g_kind == 5 ? (v & astropad::kB3 ? "R1 " : "") : v & astropad::kB3 ? "F " : "",
              v & astropad::kStart ? "START " : "", v & astropad::kCoin ? (astropad::g_kind == 5 ? "SELECT" : "CREDIT") : "");
-    Text(106, 200, 16, 0x00663bff, b);
-    Text(106, 386, 10, 0x555e70ff, H("{b}: BACK"));
+    Text(106, 200, 16, th.act, b);
+    Text(106, 386, 10, th.muted, H("{b}: BACK"));
 }
 static int g_testSel;
 static bool g_dipEdit;
 static u8 g_dip[3];
-static int g_dipRow, g_dipCol;
+static int g_dipRow;
 
 static void DrawAlign() {
     const Col edge = 0xfde047ff, dim = 0x64748bff;
@@ -1154,37 +1663,38 @@ static void DrawAlign() {
 
 static int g_vidSel;
 static void DrawTest(int gi) {
-    Rect(0, 0, 640, 480, 0x000000d8);
-    Panel(90, 70, 460, 340, 0x070d24ff, 0x050814ff, 0x3b82f6ff, 8);
-    Text(106, 82, 16, 0x67e8f9ff, "CAPCOM SYSTEM TEST / SETTINGS");
-    Text(106, 104, 10, 0x93c5fdff, "SAVED TO sd:/cps2");
-    static const char *items[8] = {"VIDEO", "GAME SETTINGS", "SCREEN (THIS GAME)", "ARCADE MENU (THIS GAME)", "CONTROLLER ORDER", "MENU MUSIC", "UI SOUNDS", "SAVE & EXIT"};
-    const char *vals[8] = {g_video == 0 ? "480i" : g_video == 1 ? "240p CRT" : "480p", "EDIT...", kRotNames[g_rot], "OPEN...", "SET UP...", g_music ? "ON" : "OFF", g_sfx ? "ON" : "OFF", ""};
+    const CabTheme &th = T();
+    Dim(th.light ? 0x0f141cd0 : 0x000000d8);
+    Panel(90, 70, 460, 340, th.panel, Mix(th.panel, th.shell, 128), th.panelB, 8);
+    Text(106, 82, 16, th.ink, "SETTINGS");
+    Text(106, 104, 10, th.muted, "SAVED TO sd:/cps2");
+    static const char *items[8] = {"VIDEO", "GAME SETTINGS", "SCREEN (THIS GAME)", "ARCADE MENU (THIS GAME)", "CONTROLLER ORDER", "CABINET PALETTE", "UI SOUNDS", "SAVE & EXIT"};
+    const char *vals[8] = {g_video == 0 ? "480i" : g_video == 1 ? "240p CRT" : "480p", "EDIT...", kRotNames[g_rot], "OPEN...", "SET UP...", th.name, g_sfx ? "ON" : "OFF", ""};
     for (int i = 0; i < 8; i++) {
         const float y = 116 + i * 29;
         const bool on = i == g_testSel;
-        Panel(106, y, 428, 26, on ? 0x1e3a8aff : 0x0b1230ff, on ? 0x172554ff : 0x0b1230ff, on ? kCyan : 0x1e3a8aff, 5);
+        Panel(106, y, 428, 26, on ? th.act : th.row, on ? Mix(th.act, 0x000000ff, 28) : th.sub, on ? th.act : th.subB, 5);
         char b[48];
         snprintf(b, sizeof b, "%d. %s", i + 1, items[i]);
-        Text(118, y + 6, 13, 0x67e8f9ff, b);
+        Text(118, y + 6, 13, on ? th.actText : th.ink, b);
         if (i < 7) {
-            if (on && (i == 2 || i == 5 || i == 6)) Text(346, y + 9, 13, 0x93c5fdff, "<");
-            TextC(450, y + 9, 13, kAmber, vals[i]);
-            if (on && (i == 2 || i == 5 || i == 6)) Text(536, y + 9, 13, 0x93c5fdff, ">");
+            if (on && (i == 2 || i == 5 || i == 6)) Text(346, y + 9, 13, th.actSub, "<");
+            TextC(450, y + 9, 13, on ? th.actText : th.act, vals[i]);
+            if (on && (i == 2 || i == 5 || i == 6)) Text(536, y + 9, 13, th.actSub, ">");
         }
     }
     char b[96];
     snprintf(b, sizeof b, "OPTIONS FOR: %s", kGames[gi].name);
-    Text(106, 354, 10, 0x93c5fdff, Fit(b, 10, 420).c_str());
-    Text(106, 368, 10, 0x64748bff, "VIDEO, MUSIC, SOUNDS: ALL GAMES. SCREEN AND ARCADE MENU: THIS GAME.");
-    Text(106, 398, 9, 0x94a3b8ff, g_usbInfo);
-    Text(106, 386, 10, 0x64748bff, H("UP/DOWN: ITEM    LEFT/RIGHT: CHANGE    {a}: SELECT    {b}: BACK"));
+    Text(106, 354, 10, th.muted, Fit(b, 10, 420).c_str());
+    Text(106, 398, 9, th.muted, g_usbInfo);
+    Text(106, 386, 10, th.muted, H("UP/DOWN: ITEM    LEFT/RIGHT: CHANGE    {a}: SELECT    {b}: BACK"));
 }
 static void DrawVideo() {
-    Rect(0, 0, 640, 480, 0x000000d8);
-    Panel(90, 70, 460, 340, 0x070d24ff, 0x050814ff, 0x3b82f6ff, 8);
-    Text(106, 82, 16, 0x67e8f9ff, "VIDEO");
-    Text(106, 104, 10, 0x93c5fdff, "SAVED TO sd:/cps2/cps2.cfg: ALL GAMES AND THIS FRONT END");
+    const CabTheme &th = T();
+    Dim(th.light ? 0x0f141cd0 : 0x000000d8);
+    Panel(90, 70, 460, 340, th.panel, Mix(th.panel, th.shell, 128), th.panelB, 8);
+    Text(106, 82, 16, th.ink, "VIDEO");
+    Text(106, 104, 10, th.muted, "SAVED TO sd:/cps2/cps2.cfg: ALL GAMES AND THIS FRONT END");
     static const char *items[5] = {"VIDEO OUTPUT", "PICTURE SCALING", "DEFLICKER (480i ONLY)", "SCREEN ALIGNMENT", "BACK"};
     static char alignTxt[24];
     snprintf(alignTxt, sizeof alignTxt, "X%+d  Y%+d", g_ax, g_ay);
@@ -1192,19 +1702,19 @@ static void DrawVideo() {
     for (int i = 0; i < 5; i++) {
         const float y = 116 + i * 29;
         const bool on = i == g_vidSel;
-        Panel(106, y, 428, 26, on ? 0x1e3a8aff : 0x0b1230ff, on ? 0x172554ff : 0x0b1230ff, on ? kCyan : 0x1e3a8aff, 5);
+        Panel(106, y, 428, 26, on ? th.act : th.row, on ? Mix(th.act, 0x000000ff, 28) : th.sub, on ? th.act : th.subB, 5);
         char b[48];
         snprintf(b, sizeof b, "%d. %s", i + 1, items[i]);
-        Text(118, y + 6, 13, 0x67e8f9ff, b);
+        Text(118, y + 6, 13, on ? th.actText : th.ink, b);
         if (i < 4) {
-            if (on && i < 3) Text(346, y + 9, 13, 0x93c5fdff, "<");
-            TextC(450, y + 9, 13, kAmber, vals[i]);
-            if (on && i < 3) Text(536, y + 9, 13, 0x93c5fdff, ">");
+            if (on && i < 3) Text(346, y + 9, 13, th.actSub, "<");
+            TextC(450, y + 9, 13, on ? th.actText : th.act, vals[i]);
+            if (on && i < 3) Text(536, y + 9, 13, th.actSub, ">");
         }
     }
-    Text(106, 276, 10, 0x64748bff, "240P CRT: NO FLICKER, SO DEFLICKER DOES NOTHING THERE. 480I: DEFLICKER SOFTENS THIN LINES.");
-    Text(106, 292, 10, 0x64748bff, "SCREEN ALIGNMENT: MOVE THE PICTURE UP, DOWN, LEFT OR RIGHT TO FIT YOUR CRT.");
-    Text(106, 386, 10, 0x64748bff, H("UP/DOWN: ITEM    LEFT/RIGHT: CHANGE    {a}: SELECT    {b}: BACK"));
+    Text(106, 276, 10, th.muted, "240P CRT: NO FLICKER, SO DEFLICKER DOES NOTHING THERE. 480I: DEFLICKER SOFTENS THIN LINES.");
+    Text(106, 292, 10, th.muted, "SCREEN ALIGNMENT: MOVE THE PICTURE UP, DOWN, LEFT OR RIGHT TO FIT YOUR CRT.");
+    Text(106, 386, 10, th.muted, H("UP/DOWN: ITEM    LEFT/RIGHT: CHANGE    {a}: SELECT    {b}: BACK"));
 }
 
 // ---- the game's options (its DIP switches, by name) and presets
@@ -1268,7 +1778,7 @@ static const CheatSet *CheatsOf(int gi) {
 }
 static void LoadCheats(int gi) {
     char path[128];
-    snprintf(path, sizeof path, HOME "/%s.cheats", kGames[gi].romset);
+    snprintf(path, sizeof path, HP("/%s.cheats"), kGames[gi].romset);
     g_cheatOn = 0;
     if (FILE *f = fopen(path, "r")) {
         unsigned i, a, v;
@@ -1280,7 +1790,7 @@ static void LoadCheats(int gi) {
 static void SaveCheats(int gi) {
     const CheatSet *cs = CheatsOf(gi);
     char path[128];
-    snprintf(path, sizeof path, HOME "/%s.cheats", kGames[gi].romset);
+    snprintf(path, sizeof path, HP("/%s.cheats"), kGames[gi].romset);
     if (FILE *f = fopen(path, "w")) {
         if (cs)
             for (int i = 0; i < cs->n; i++)
@@ -1295,16 +1805,17 @@ static int DipRows(int gi) {
 }
 
 static void DrawDip(int gi) {
+    const CabTheme &th = T();
     const Game &g = kGames[gi];
-    Rect(0, 0, 640, 480, 0x000000e0);
-    Panel(90, 60, 460, 360, kIvT, kIvM, kIvBd, 10);
-    Text(106, 72, 16, kDk, "GAME SETTINGS");
-    Text(106, 94, 11, 0x555e70ff, Fit(g.name, 11, 420).c_str());
+    Dim(th.light ? 0x0f141cd8 : 0x000000e0);
+    Panel(90, 60, 460, 360, th.panel, Mix(th.panel, th.shell, 128), th.panelB, 10);
+    Text(106, 72, 16, th.ink, "GAME SETTINGS");
+    Text(106, 94, 11, th.muted, Fit(g.name, 11, 420).c_str());
     const CheatSet *cs = CheatsOf(gi);
     const int ndip = g.nopts ? g.nopts + 1 : 0, total = DipRows(gi);
     if (!total) {
-        Wrap(106, 150, 420, 13, 18, 0x252c3dff, "This game has no adjustable settings yet. It runs with its standard arcade settings.");
-        TextC(320, 390, 10, 0x555e70ff, H("{b}: BACK"));
+        Wrap(106, 150, 420, 13, 18, th.rowT, "This game has no adjustable settings yet. It runs with its standard arcade settings.");
+        TextC(320, 390, 10, th.muted, H("{b}: BACK"));
         return;
     }
     if (g_dipRow < g_dipTop) g_dipTop = g_dipRow;
@@ -1313,7 +1824,7 @@ static void DrawDip(int gi) {
         const int r = g_dipTop + k;
         const float y = 114 + k * 38;
         const bool on = r == g_dipRow;
-        Panel(106, y, 428, 34, on ? 0x121826ff : 0xfaf7efff, on ? 0x1d273dff : 0xefeadfff, on ? kGreen : 0xd5cebfff, 6);
+        Panel(106, y, 428, 34, on ? th.act : th.row, on ? Mix(th.act, 0x000000ff, 28) : th.sub, on ? th.act : th.subB, 6);
         const bool cheat = r >= ndip;
         const char *name, *val;
         if (cheat) {
@@ -1328,24 +1839,56 @@ static void DrawDip(int gi) {
             const int i = OptIdx(g.opts[r - 1], g_dip);
             val = i >= 0 ? g.opts[r - 1].ch[i].label : "CUSTOM";
         }
-        Text(118, y + 10, 13, on ? 0xffffffff : kDk, Fit(name, 13, 250).c_str());
+        Text(118, y + 10, 13, on ? th.actText : th.ink, Fit(name, 13, 250).c_str());
         if (on) {
-            Text(396, y + 10, 13, kGreen, "<");
-            Text(516, y + 10, 13, kGreen, ">");
+            Text(396, y + 10, 13, th.actSub, "<");
+            Text(516, y + 10, 13, th.actSub, ">");
         }
         const bool isOn = cheat && ((g_cheatOn >> (r - ndip)) & 1);
-        Col vc = cheat ? (isOn ? (on ? kMint : 0x00663bff) : (on ? 0x94a3b8ff : 0x6b7385ff)) : r == 0 ? (on ? kMint : 0x00663bff) : (on ? kAmber : 0x9a5b00ff);
+        Col vc = cheat ? (isOn ? (on ? th.actText : th.act) : (on ? th.actSub : th.muted)) : r == 0 ? (on ? th.actText : th.act) : (on ? th.actText : th.acc2);
         TextC(460, y + 10, 13, vc, Fit(val, 13, 100).c_str());
     }
     if (total > 7) {
-        const float th = 266.0f * 7 / total, ty = 114 + (266.0f - th) * g_dipTop / (total - 7);
-        Rect(538, ty, 4, th, 0x9f9787ff);
+        const float thH = 266.0f * 7 / total, ty = 114 + (266.0f - thH) * g_dipTop / (total - 7);
+        Rect(538, ty, 4, thH, th.subB);
     }
-    Text(106, 392, 10, 0x555e70ff, H("UP/DOWN: SETTING   LEFT/RIGHT: CHANGE   {b}: SAVE AND BACK"));
+    Text(106, 392, 10, th.muted, H("UP/DOWN: SETTING   LEFT/RIGHT: CHANGE   {b}: SAVE AND BACK"));
 }
 
+// the background: seven big soft orbs of the theme's colours drifting on their own paths (the mockup's fluid mesh swirl)
+static void DrawSwirl() {
+    const CabTheme &th = T();
+    struct Orb { float cx, cy, rx, ry, sp, ph, rad, al; int ci; };
+    static const Orb orbs[7] = {
+        {0.22f, 0.25f, 0.22f, 0.18f, 0.0085f, 0.0f, 0.28f, 0.85f, 0}, {0.78f, 0.28f, 0.20f, 0.22f, -0.0072f, 1.3f, 0.30f, 0.82f, 1},
+        {0.50f, 0.78f, 0.26f, 0.16f, 0.0078f, 2.6f, 0.30f, 0.85f, 2}, {0.18f, 0.74f, 0.18f, 0.20f, -0.0092f, 3.8f, 0.24f, 0.55f, 3},
+        {0.82f, 0.72f, 0.20f, 0.20f, 0.0068f, 5.0f, 0.28f, 0.80f, 4}, {0.52f, 0.22f, 0.22f, 0.16f, -0.0080f, 1.9f, 0.26f, 0.78f, 1},
+        {0.45f, 0.54f, 0.24f, 0.22f, 0.0095f, 4.2f, 0.25f, 0.82f, 5}};
+    const Col pal[6] = {th.act, th.acc3, th.act, th.acc2, th.acc3, th.act};
+    const float t = (float)g_frame;
+    SetMode(1);
+    BindTex(&g_orbTex);
+    if (th.light) GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+    else GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_ONE, GX_LO_CLEAR); // added, like the mockup's "screen"
+    GX_Begin(GX_QUADS, GX_VTXFMT0, 28);
+    for (const Orb &o : orbs) {
+        const float a = t * o.sp + o.ph;
+        const float ox = (o.cx + cosf(a) * o.rx + sinf(a * 0.75f) * 0.07f) * 640.0f;
+        const float oy = (o.cy + sinf(a * 1.2f) * o.ry + cosf(a * 0.65f) * 0.07f) * 480.0f;
+        const float RX = 640.0f * o.rad * (1.15f + 0.18f * sinf(a * 1.5f)), RY = 640.0f * o.rad * (0.72f + 0.14f * cosf(a * 1.3f));
+        const float cs = cosf(a * 0.8f), sn = sinf(a * 0.8f);
+        const float gain = th.light ? 0.16f : 0.26f;
+        const Col c = Alpha(pal[o.ci], (u32)(255.0f * o.al * gain));
+        const float px[4] = {-RX, RX, RX, -RX}, py[4] = {-RY, -RY, RY, RY}, tu[4] = {0, 1, 1, 0}, tv[4] = {0, 0, 1, 1};
+        for (int k = 0; k < 4; k++) V(ox + px[k] * cs - py[k] * sn, oy + px[k] * sn + py[k] * cs, c, tu[k], tv[k]);
+    }
+    GX_End();
+    GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+}
 static void DrawBackground() {
-    RectV(0, 0, 640, 480, 0x0b0f1aff, 0x070a10ff);
+    const CabTheme &th = T();
+    RectV(0, 0, 640, 480, th.bg0, th.bg1);
+    DrawSwirl();
 }
 
 static void EndFrame() {
@@ -1360,9 +1903,10 @@ static void EndFrame() {
 }
 
 static void Loading(const char *name) {
+    const CabTheme &th = T();
     DrawBackground();
-    TextC(320, 200, 26, 0xffffffff, "LOADING");
-    TextC(320, 240, 16, kMint, Fit(name, 16, 560).c_str());
+    TextC(320, 200, 26, th.ink, "LOADING");
+    TextC(320, 240, 16, th.act, Fit(name, 16, 560).c_str());
     EndFrame();
     EndFrame();
 }
@@ -1383,15 +1927,30 @@ static void Stage(u32 color) {
     VIDEO_WaitVSync();
     VIDEO_WaitVSync();
 }
+// is IOS 58 installed on this console? (reloading an IOS that is not there leaves the system unusable)
+static bool Ios58Present() {
+    u32 n = 0;
+    if (ES_GetNumTitles(&n) < 0 || n == 0 || n > 2048) return false;
+    u64 *t = (u64 *)memalign(32, ((n * 8) + 31) & ~31u);
+    if (!t) return false;
+    bool found = false;
+    if (ES_GetTitles(t, n) >= 0)
+        for (u32 i = 0; i < n; i++)
+            if (t[i] == 0x000000010000003AULL) found = true;
+    free(t);
+    return found;
+}
 int main() {
     const int iosWas = IOS_GetVersion(); // (IOS 58 has the USB 2.0 driver: if the channel started this on another IOS, it is reloaded, before the SD card is opened)
     int iosRet = 0;
-    if (iosWas != 58) iosRet = IOS_ReloadIOS(58);
+    if (iosWas != 58 && Ios58Present()) iosRet = IOS_ReloadIOS(58);
+    else if (iosWas != 58) iosRet = -999; // (IOS 58 is not installed: stay on the current IOS, USB pads may not work)
     Stage(COLOR_RED);
     fatInitDefault();
+    InitHome();
     Stage(COLOR_YELLOW);
-    mkdir("sd:/cps2", 0777);
-    Log("---- launcher start");
+    mkdir(HP(""), 0777);
+    Log("---- launcher start (build " __DATE__ " " __TIME__ ")");
     { char ib[96]; snprintf(ib, sizeof ib, "ios: started on %d, reload 58 -> %d, now %d", iosWas, iosRet, (int)IOS_GetVersion()); Log(ib); }
     CONF_Init();
     PAD_Init();
@@ -1400,11 +1959,11 @@ int main() {
     GxInit();
     Log("gx ok");
     Stage(COLOR_BLUE);
-    mkdir(HOME, 0777);
-    mkdir(HOME "/games", 0777);
-    mkdir(HOME "/art", 0777);
+    mkdir(HP(""), 0777);
+    mkdir(HP("/games"), 0777);
+    mkdir(HP("/art"), 0777);
     ReadCfg();
-    astropad::Start();
+    if (IOS_GetVersion() == 58) astropad::Start(); // (the USB pad code needs IOS 58's USB 2.0 driver: on other IOSes, a Wii Mini, it is left alone)
     { char b[96]; snprintf(b, sizeof b, "astro pad: %s", astropad::g_status); Log(b); }
     { char b[200]; snprintf(b, sizeof b, "pad endpoints: %s -> using %02X/%d reports %d", astropad::g_epInfo, astropad::g_ep, astropad::g_epSize, (int)astropad::g_reports); Log(b); }
     ApplyAlign();
@@ -1453,21 +2012,21 @@ int main() {
                 g_sel = (g_sel + (int)g_list.size() - 1) % (int)g_list.size();
             }
             if (g_sel < g_top) g_top = g_sel;
-            if (g_sel > g_top + 6) g_top = g_sel - 6;
+            if (g_sel > g_top + kRows - 1) g_top = g_sel - (kRows - 1);
             if (p & kR) {
-                g_tab = (g_tab + 1) % 4;
+                g_tab = (g_tab + 1) % kTabs;
                 Rebuild();
             }
             if (p & kL) {
-                g_tab = (g_tab + 3) % 4;
+                g_tab = (g_tab + kTabs - 1) % kTabs;
                 Rebuild();
             }
-            if ((p & kRight) && !g_list.empty()) g_sel = std::min(g_sel + 7, (int)g_list.size() - 1);
-            if ((p & kLeft) && !g_list.empty()) g_sel = std::max(g_sel - 7, 0);
+            if ((p & kRight) && !g_list.empty()) g_sel = std::min(g_sel + kRows, (int)g_list.size() - 1);
+            if ((p & kLeft) && !g_list.empty()) g_sel = std::max(g_sel - kRows, 0);
             if (gi >= 0 && (p & kY) && g_device != 2) {
                 g_fav[gi] = !g_fav[gi];
                 WriteFav(-1);
-                if (g_tab == 3) Rebuild();
+                if (g_tab == 5) Rebuild();
             }
             if (gi >= 0 && (p & kX)) overlay = 1;
             if (p & kTest) {
@@ -1486,7 +2045,7 @@ int main() {
                     char path[128];
                     WriteCfg();
                     WriteFav(gi);
-                    snprintf(path, sizeof path, HOME "/games/%s.dol", kGames[gi].id);
+                    snprintf(path, sizeof path, HP("/games/%s.dol"), kGames[gi].id);
                     Loading(kGames[gi].name);
                     Log(path);
                     MusicStop();
@@ -1494,7 +2053,7 @@ int main() {
                     astropad::Stop(); // (let the pad go before the game starts: a read left waiting would write into the game)
                     const char *err = BootDol(path, ArenaAlloc);
                     AudioUp();
-                    astropad::Start(); // (the game did not start: the pad again)
+                    if (IOS_GetVersion() == 58) astropad::Start(); // (the game did not start: the pad again)
                     MusicStart();
                     char b[160];
                     snprintf(b, sizeof b, "COULD NOT START: %s", err);
@@ -1534,7 +2093,7 @@ int main() {
             const int d = ((p & kRight) ? 1 : 0) - ((p & kLeft) ? 1 : 0);
             if (d) {
                 if (g_testSel == 2) g_rot = (g_rot + 3 + d) % 3;
-                if (g_testSel == 5) { g_music = !g_music; if (g_music) MusicStart(); else MusicStop(); WriteFav(g_last); }
+                if (g_testSel == 5) { g_theme = (g_theme + kNumThemes + d) % kNumThemes; WriteFav(g_last); }
                 if (g_testSel == 6) { g_sfx = !g_sfx; WriteFav(g_last); }
             }
             if (p & kA) {
@@ -1559,29 +2118,28 @@ int main() {
                         SaveRot(kGames[gi]);
                         WriteCfg();
                         WriteFav(gi);
-                        if (FILE *tf = fopen(HOME "/testmenu.flag", "w")) { fputs("1\n", tf); fclose(tf); }
-                        snprintf(path, sizeof path, HOME "/games/%s.dol", kGames[gi].id);
+                        if (FILE *tf = fopen(HP("/testmenu.flag"), "w")) { fputs("1\n", tf); fclose(tf); }
+                        snprintf(path, sizeof path, HP("/games/%s.dol"), kGames[gi].id);
                         Loading(kGames[gi].name);
                         MusicStop();
-                    AudioDown();
-                    astropad::Stop(); // (let the pad go before the game starts: a read left waiting would write into the game)
-                    const char *err = BootDol(path, ArenaAlloc);
-                    AudioUp();
-                    astropad::Start(); // (the game did not start: the pad again)
-                    MusicStart();
+                        AudioDown();
+                        astropad::Stop(); // (let the pad go before the game starts: a read left waiting would write into the game)
+                        const char *err = BootDol(path, ArenaAlloc);
+                        AudioUp();
+                        if (IOS_GetVersion() == 58) astropad::Start(); // (the game did not start: the pad again)
+                        MusicStart();
                         char b[160];
                         snprintf(b, sizeof b, "COULD NOT START: %s", err);
                         Log(b);
                         Toast(b);
-                        remove(HOME "/testmenu.flag");
+                        remove(HP("/testmenu.flag"));
                         VIDEO_SetBlack(FALSE);
                     }
                 } else if (g_testSel == 4) {
                     overlay = 3;
                     LoadAssign();
                 } else if (g_testSel == 5) {
-                    g_music = !g_music;
-                    if (g_music) MusicStart(); else MusicStop();
+                    g_theme = (g_theme + 1) % kNumThemes;
                     WriteFav(g_last);
                 } else if (g_testSel == 6) {
                     g_sfx = !g_sfx;
@@ -1653,7 +2211,10 @@ int main() {
             DrawScreenBox(gi);
             DrawCard(gi);
         } else {
-            Panel(276, 92, 336, 308, 0x0b1220ff, 0x070b14ff, 0x1e293bff, 7);
+            const CabTheme &th = T();
+            Panel(300, 66, 325, 182, th.panelT, th.panelT, th.panelB, 10);
+            Panel(300, 254, 325, 148, th.panelT, th.panelT, th.panelB, 8);
+            TextC(462, 150, 13, th.muted, "NO GAME SELECTED");
         }
         DrawFooter();
         if (overlay == 1 && gi >= 0) DrawMoves(gi);

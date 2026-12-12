@@ -139,8 +139,8 @@ struct RomList {
     // "<sidecar>.gfxext". The pages: sizes and counts (see machine/pagedfile.h)
     bool streamPlus = false;
     std::string sidecar;
-    size_t gfxPageSize = 16 * 1024, sndPageSize = 64 * 1024;
-    int gfxPages = 384, sndPages = 64, stockPages = 384; // (the stock graphics are streamed too, from "<sidecar>.gfxbase")
+    size_t gfxPageSize = 16 * 1024, sndPageSize = 16 * 1024;
+    int gfxPages = 384, sndPages = 256, stockPages = 384; // (the stock graphics are streamed too, from "<sidecar>.gfxbase")
     // The set's name in ROM collections, and its parent set's (collections often keep the files a set
     // shares with its parent only in the parent's zip)
     std::string set, parent;

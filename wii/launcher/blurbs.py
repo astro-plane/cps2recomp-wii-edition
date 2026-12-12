@@ -44,6 +44,24 @@ YEARS["mshex"] = YEARS.get("msh", 1995)
 BLURBS["dstlkex"] = dict(BLURBS.get("dstlk", {}), desc="Darkstalkers with a Console mode, playable Huitzil and Pyron, restored animations and eight palettes per fighter.")
 YEARS["dstlkex"] = YEARS.get("dstlk", 1994)
 
+BLURBS["mshvsfex"] = dict(BLURBS.get("mshvsf", {}), desc="Marvel vs. Street Fighter with Norimaro, Cyber-Akuma and Apocalypse, hidden fighters on Start, any two-fighter team, extra colors and a Console mode.")
+YEARS["mshvsfex"] = YEARS.get("mshvsf", 1997)
+
+BLURBS["sfaex"] = dict(BLURBS.get("sfa", {}), desc="Street Fighter Alpha with Akuma, Dan, M. Bison and Random, six colors each, a Console mode with training, Dramatic Battle and survival, and extra speeds.")
+YEARS["sfaex"] = YEARS.get("sfa", 1995)
+
+BLURBS["sfa2ex"] = dict(BLURBS.get("sfz2al", {}), desc="Street Fighter Alpha 2 with Cammy and Random, EX Akuma and EX Cammy, every secret unlocked, and a Console mode with training, Dramatic Battle and survival.")
+YEARS["sfa2ex"] = YEARS.get("sfz2al", 1996)
+
+BLURBS["ssf2ex"] = dict(BLURBS.get("ssf2t", {}), desc="Super Turbo with Akuma, Shin Akuma and Ten Akuma, a random select, the bonus stages back, extra colors for everyone, and a Console mode with versus and training.")
+YEARS["ssf2ex"] = YEARS.get("ssf2t", 1994)
+
+BLURBS["xmvsfex"] = dict(BLURBS.get("xmvsf", {}), desc="X-Men vs. Street Fighter with a playable Apocalypse, Akuma on the select screen, extra colors for everyone, restored English text, and a Console mode with versus and training.")
+YEARS["xmvsfex"] = YEARS.get("xmvsf", 1996)
+
+BLURBS["nw2arr"] = dict(BLURBS.get("vhunt2", {}), desc="Vampire Hunter 2 with Jedah, Lilith, Q-Bee, B.B. Hood and Dee, the Arrange edition's game system, and a NIGHTMARE difficulty.")
+YEARS["nw2arr"] = YEARS.get("vhunt2", 1997)
+
 YEARS["mvscu"] = YEARS["mvsc"]
 if "mvsc" in BLURBS: BLURBS["mvscu"] = BLURBS["mvsc"]
 

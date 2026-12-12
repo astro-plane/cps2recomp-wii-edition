@@ -170,6 +170,10 @@ public:
     // The arranged CD music of a fan patch (machine/cdmusic.h), when the game has a pack: it takes the classic CPS-1's music requests
     CdMusic cdMusic;
     uint8_t CdMusicRequest(uint8_t code);
+    void CdMusicQsoundRequest();
+    // Diagnostics (the Wii's log): requests of the QSound shared memory, the last song asked for, and how many had a track
+    unsigned cdQRequests = 0, cdQTracks = 0;
+    int cdQLastSong = -1;
     // A request left for the sound side as the game leaves one (sixteen bytes, the last written last), not seen by
     // the soundtrack: for the music switched over by the player. Only when the last request has been taken (the
     // sixteenth byte back to FF); false when not yet, to be tried again
@@ -284,7 +288,20 @@ private:
     }
     void ObjectWritten(int bank, uint32_t address) {
         if (cpsPlus) {
-            objectsFromExtra[bank][(address & 0x1FFE) / 8] = (address & 0x4000) != 0;
+            // An entry is the extra set's (mark 1) when a word of it is written through the alias window (704000, 70C000). The copy
+            // routine reading what the mod added in the stock program's free space (3F0000-3FFFFF: the lamps, lamp posts and glows of
+            // the ship stage, written through the stock window) makes it the extra set's one bank up (mark 2: tile + 0x10000; the
+            // game's y word carries no bank bits for them, and the pieces are at 0x10590-0x10640 of the extra set). Only a first word
+            // written from anywhere else makes it the stock set's again.
+            uint8_t &mark = objectsFromExtra[bank][(address & 0x1FFE) / 8];
+            const bool fromAdded = (cpu.a[0] >> 16) == 0x3F || (cpu.a[1] >> 16) == 0x3F;
+            if (address & 0x4000) {
+                mark = 1;
+            } else if (fromAdded) {
+                mark = 2;
+            } else if ((address & 6) == 0) {
+                mark = 0;
+            }
             return;
         }
         if (m_extra && (address & 6) == 0) { // (an entry's first word)

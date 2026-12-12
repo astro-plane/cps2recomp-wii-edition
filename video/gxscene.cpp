@@ -136,7 +136,7 @@ void TileCache::Prefetch(const uint16_t *objects, const uint8_t *marks, int entr
         if (!pager) {
             continue;
         }
-        const uint32_t code = o[2] + ((static_cast<uint32_t>(o[1]) & 0x6000u) << 3);
+        const uint32_t code = o[2] + ((static_cast<uint32_t>(o[1]) & 0x6000u) << 3) + (marks[e] == 2 ? 0x10000u : 0u); // (mark 2: a bank up)
         const uint16_t attr = o[3];
         const int across = ((attr >> 8) & 0x0F) + 1, down = ((attr >> 12) & 0x0F) + 1;
         // (the entry's tiles: a block of up to 16 across wraps within its row of sixteen; the pages it spans)
@@ -168,15 +168,18 @@ int TileCache::Get(UnitClass c, uint32_t at, bool &empty) {
     const int size = Size(c), rowBytes = c == k32 ? 16 : 8, parts = size / 8;
     const size_t tileBytes = static_cast<size_t>(size - 1) * rowBytes + parts * 4;
     const uint8_t *src = nullptr;
+    bool later = false; // (the page is being read by the helper: the tile is left out of this frame, not waited for)
     if (m_extra && at >= kExtraBase) {
-        src = m_extra->Get(at - kExtraBase, tileBytes); // (CPS+: read a page at a time)
+        src = m_extra->GetOrAsk(at - kExtraBase, tileBytes, later); // (CPS+: read a page at a time)
     } else if (m_stock && at < kExtraBase) {
-        src = m_stock->Get(at, tileBytes);
+        src = m_stock->GetOrAsk(at, tileBytes, later);
     } else if (m_g && at < m_size && static_cast<size_t>(at) + tileBytes <= m_size) {
         src = &m_g[at];
     }
     if (!src) {
-        outside++;
+        if (!later) {
+            outside++;
+        }
         return -1;
     }
     const int slots = static_cast<int>(m_key[c].size());
@@ -586,7 +589,7 @@ void Build(const Frame &f, TileCache &cache, Scene &scene) {
                     const int cy = flipY ? down - 1 - ty : ty;
                     tile = (!flipX && !flipY) ? (code & ~0xFu) + ((code + cx) & 0xF) + 0x10 * cy : code + cx + 0x10 * cy;
                 }
-                e.Tile(k16, tile * 128 + ((f.cpsPlus && f.objExt[i >> 2]) ? kExtraBase : 0), sx, sy - Video::kFirstLine, flipX, flipY, line, level, level ? kColour : kClaim, 0, kH);
+                e.Tile(k16, (f.cpsPlus && f.objExt[i >> 2]) ? (tile + (f.objExt[i >> 2] == 2 ? 0x10000u : 0u)) * 128 + kExtraBase : tile * 128, sx, sy - Video::kFirstLine, flipX, flipY, line, level, level ? kColour : kClaim, 0, kH);
             }
         }
     }

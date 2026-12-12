@@ -6,11 +6,25 @@
 #include "../runtime/state.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace cps2recomp {
 
 namespace {
+// Diagnostic (CPS2RECOMP_GFX_STATS=1): how often the extra graphics are asked for, and how often the place is past their end
+struct GfxStats {
+    unsigned long scroll = 0, scrollOver = 0, object = 0, objectOver = 0;
+    unsigned long long scrollMax = 0, objectMax = 0;
+    bool on = getenv("CPS2RECOMP_GFX_STATS") != nullptr;
+    ~GfxStats() {
+        if (on) {
+            fprintf(stderr, "gfx stats: extra scroll tiles %lu (past the end %lu, highest place %llX), extra objects %lu (past the end %lu, highest place %llX)\n",
+                    scroll, scrollOver, scrollMax, object, objectOver, objectMax);
+        }
+    }
+} g_gfxStats;
     // CPS-A registers (word index)
     enum { kScroll1Base = 1, kScroll2Base = 2, kScroll3Base = 3, kOtherBase = 4, kPaletteBase = 5 };
     enum { kScroll1X = 6, kRowScrollOffset = 16, kVideoControl = 17 };
@@ -183,6 +197,11 @@ void Video::DrawScroll(int which, int rasterLine, uint16_t *pens, uint8_t *prior
         // (a tile of the extra set's: in its graphics)
         const bool extra = m_extraGraphics && (m_cpsPlus ? (attr & 0x200) != 0 : m_scrollFromExtra && m_scrollFromExtra[(base + index * 4) / 4]);
         const uint8_t *graphics = extra ? m_extraGraphics : m_src.graphics;
+        if (extra && g_gfxStats.on) {
+            g_gfxStats.scroll++;
+            g_gfxStats.scrollMax = std::max<unsigned long long>(g_gfxStats.scrollMax, at);
+            if (at + rowBytes > m_extraGraphicsSize) g_gfxStats.scrollOver++;
+        }
         if (at + rowBytes > (extra ? m_extraGraphicsSize : m_src.graphicsSize)) {
             continue;
         }
@@ -243,6 +262,7 @@ void Video::DrawObjects(int rasterLine, uint16_t *pens, uint8_t *priority, const
                                                                (markFront && (m_objects[i] & 0x1000) ? kFrontPixel : 0));
         // (an object of the extra set's: its tiles are in its graphics)
         const bool extra = m_extraGraphics && m_objectsFromExtra[i / 4];
+        const uint32_t up = extra && m_objectsFromExtra[i / 4] == 2 ? 0x10000u : 0u; // (Machine::ObjectWritten's mark 2: a bank up)
         const uint8_t *graphics = extra ? m_extraGraphics : m_src.graphics;
         const size_t graphicsSize = extra ? m_extraGraphicsSize : m_src.graphicsSize;
         // (where the first column drawn is in the object's own count across, which wraps at 1024)
@@ -267,7 +287,12 @@ void Video::DrawObjects(int rasterLine, uint16_t *pens, uint8_t *priority, const
                     // (a plain block wraps within its row of sixteen tiles; flipped ones do not)
                     tile = (!flipX && !flipY) ? (code & ~0xFu) + ((code + cx) & 0xF) + 0x10 * cy : code + cx + 0x10 * cy;
                 }
-                const uint32_t at = (tile * 128 + static_cast<uint32_t>(flipY ? 15 - line : line) * 8);
+                const uint32_t at = ((tile + up) * 128 + static_cast<uint32_t>(flipY ? 15 - line : line) * 8);
+                if (extra && g_gfxStats.on) {
+                    g_gfxStats.object++;
+                    g_gfxStats.objectMax = std::max<unsigned long long>(g_gfxStats.objectMax, at);
+                    if (at + 8 > graphicsSize) g_gfxStats.objectOver++;
+                }
                 if (at + 8 > graphicsSize) {
                     continue;
                 }

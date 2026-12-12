@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -75,6 +76,13 @@ public:
     }
 
     uint64_t hits = 0, misses = 0, failed = 0;
+    // Diagnostics: the page reads that took over 4 ms and the longest read (ms) since the last TakeReadStats
+    unsigned slowReads = 0, longestMs = 0;
+    void TakeReadStats(unsigned &slow, unsigned &longest) {
+        slow = slowReads;
+        longest = longestMs;
+        slowReads = longestMs = 0;
+    }
     // Pages in memory and how many are kept
     int Resident() const {
         int n = 0;
@@ -120,7 +128,14 @@ private:
         uint8_t *at = &m_page[static_cast<size_t>(victim) * m_pageSize];
         const uint64_t first = page << m_shift;
         const size_t want = static_cast<size_t>(std::min<uint64_t>(m_pageSize, m_size - first));
-        if (!m_read(first, at, want)) {
+        const auto began = std::chrono::steady_clock::now();
+        const bool ok = m_read(first, at, want);
+        const unsigned ms = static_cast<unsigned>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count());
+        if (ms > 4) {
+            slowReads++;
+        }
+        longestMs = std::max(longestMs, ms);
+        if (!ok) {
             failed++;
             return -1;
         }

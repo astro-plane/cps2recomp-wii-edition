@@ -5,6 +5,8 @@
 
 #include "../runtime/state.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace cps2recomp::native_video {
@@ -135,6 +137,9 @@ void Raster::Objects(const ObjectList &list, const PictureOptions &options) {
                 t.shift = static_cast<int16_t>(options.object ? options.object(code, attr, i / 4) : 0);
                 t.hidden = options.hideObject && options.hideObject(code, attr);
                 t.extra = list.fromExtra[i / 4] != 0;
+                if (list.fromExtra[i / 4] == 2) {
+                    t.tile += 0x10000; // (Machine::ObjectWritten's mark 2: a bank up of the extra set)
+                }
                 t.marks = static_cast<uint8_t>((options.panelObject && options.panelObject(code, attr) ? kPanelPixel : 0) |
                                                (options.markFront && (x & 0x1000) ? kFrontPixel : 0));
                 m_tiles.push_back(t);
@@ -206,6 +211,10 @@ void Raster::DrawScroll(int which, int rasterLine, const Layers &layers, const u
         at += static_cast<uint32_t>(flipY ? size - 1 - line : line) * rowBytes;
         // (a tile of another set's: in its graphics)
         const bool extra = m_extraGraphics && scrollExtra && scrollExtra[(base + index * 4) / 4];
+        if (extra && getenv("CPS2RECOMP_GFX_STATS")) {
+            static unsigned long n = 0;
+            if ((++n & 0xFFFF) == 1) fprintf(stderr, "native: extra scroll tiles so far %lu\n", n);
+        }
         const uint8_t *graphics = extra ? m_extraGraphics : m_graphics;
         if (at + rowBytes > (extra ? m_extraGraphicsSize : m_graphicsSize)) {
             continue;
@@ -297,6 +306,10 @@ void Raster::DrawObjects(int rasterLine, const Layers &layers, const PictureOpti
         }
         const int line = rasterLine - sy;
         const uint32_t at = t.tile * 128 + static_cast<uint32_t>(t.flipY ? 15 - line : line) * 8;
+        if (t.extra && getenv("CPS2RECOMP_GFX_STATS")) {
+            static unsigned long n = 0;
+            if ((++n & 0xFFFF) == 1) fprintf(stderr, "native: extra object tiles so far %lu (place %X of %zu)\n", n, t.tile * 128, m_extraGraphicsSize);
+        }
         const uint8_t *graphics = t.extra && m_extraGraphics ? m_extraGraphics : m_graphics;
         if (at + 8 > (t.extra && m_extraGraphics ? m_extraGraphicsSize : m_graphicsSize)) {
             continue;

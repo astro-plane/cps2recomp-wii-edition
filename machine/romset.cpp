@@ -278,7 +278,7 @@ namespace {
 
     // The CPS+ extra graphics in the order the video wants them, in a file of their own (a bank at a time: the shuffle
     // is within a bank of 2 MiB). Made once; written under another name and renamed, so that a file there is whole.
-    bool MakeGraphicsFile(const Places &places, const RomFile &file, const std::string &path, std::string &error) {
+    bool MakeGraphicsFile(const Places &places, const RomFile &file, const std::string &path, std::string &error, bool unshuffle = true) {
         PagedFile::Read read;
         uint64_t size = 0;
         if (!OpenSource(places, file, read, size, error)) {
@@ -307,7 +307,7 @@ namespace {
                 fclose(out);
                 return false;
             }
-            if (n == bank) {
+            if (unshuffle && n == bank) {
                 Unshuffle(words.data(), bank / 8);
             }
             if (fwrite(words.data(), 1, n, out) != n) {
@@ -972,8 +972,23 @@ bool LoadRomSet(const std::string &path, const RomList &list, RomSet &set, std::
                     return fseek(f.get(), static_cast<long>(at), SEEK_SET) == 0 && fread(out, 1, n, f.get()) == n;
                 };
             }
-            if (!OpenSource(folder, list.plusSamples[0], sndRead, sndSize, error)) {
-                return false;
+            // (the samples: a zip's file is packed, and a page of it is found by unpacking from its start, 100 ms and more on a
+            // Wii: so they too are kept whole in a file beside the set, made the first time)
+            {
+                const std::string sndPath = list.sidecar + ".sndext";
+                if (!MakeGraphicsFile(folder, list.plusSamples[0], sndPath, error, false)) {
+                    return false;
+                }
+                std::shared_ptr<FILE> f(fopen(PathOf(sndPath).c_str(), "rb"), [](FILE *p) { if (p) fclose(p); });
+                if (!f) {
+                    error = "cannot read " + sndPath;
+                    return false;
+                }
+                fseek(f.get(), 0, SEEK_END);
+                sndSize = static_cast<uint64_t>(ftell(f.get()));
+                sndRead = [f](uint64_t at, uint8_t *out, size_t n) {
+                    return fseek(f.get(), static_cast<long>(at), SEEK_SET) == 0 && fread(out, 1, n, f.get()) == n;
+                };
             }
             if (streamStock) {
                 const std::string basePath = list.sidecar + ".gfxbase";
