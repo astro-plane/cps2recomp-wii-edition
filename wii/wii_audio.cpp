@@ -48,6 +48,16 @@ void AudioOpen() {
     g_open = true;
 }
 
+void AudioClose() { // (before another program is started: the DMA stopped and its callback let go)
+    if (!g_open) return;
+    AUDIO_RegisterDMACallback(nullptr);
+    AUDIO_StopDMA();
+    g_open = false;
+    g_head = g_tail = 0;
+    g_pos = 0;
+    g_level = -1;
+}
+
 unsigned AudioDry() { return g_dry; }
 unsigned AudioBlocks() { return g_blocks; }
 unsigned AudioRing() { return g_head - g_tail; }
@@ -58,8 +68,10 @@ void AudioPush(const int16_t *in, int n, int rate) {
     const uint32_t have = g_head - g_tail;
     if (g_level < 0) g_level = have;
     g_level += (static_cast<double>(have) - g_level) * 0.05;
-    double stretch = (static_cast<double>(kTarget) - g_level) * 0.00006;
-    stretch = stretch > 0.2 ? 0.2 : stretch < -0.05 ? -0.05 : stretch;
+    // (a gentle correction, at most half a percent: more is heard as the pitch wavering, in the games that keep their
+    // own frame rate (The Simpsons, TMNT: 59.185 Hz) and fill the ring unevenly against the Wii's refresh)
+    double stretch = (static_cast<double>(kTarget) - g_level) * 0.000005;
+    stretch = stretch > 0.005 ? 0.005 : stretch < -0.005 ? -0.005 : stretch;
     const double step = static_cast<double>(rate) / (kOut * (1.0 + stretch));
     if (have + static_cast<uint32_t>(n / step) + 2 >= kRing) return; // far too full: this frame's sound is dropped
     while (g_pos < n) {
