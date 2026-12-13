@@ -72,6 +72,89 @@ The sets whose names end in a region letter (for example `sfa2u`, `progearu`) ar
 Games are listed here when the repository has configuration for them. Which ones run well on a Wii depends on the
 game, so treat this as "builds and boots", not a compatibility guarantee.
 
+## Patched games (EX, MAX, Arrange)
+
+Besides the stock sets, the repository has configuration for fan patches from **[Arcade Patches](https://arcadepatches.com)**
+([changelog](https://arcadepatches.com/changelog/)). **None of their files are in this repository and none ever should
+be.** Each patch ships as a *kit*: a small builder (Python) that rebuilds the finished set on your computer from ROMs and
+discs you already own, checking every file against the expected checksums, so a wrong or missing input stops the build with
+a message naming it. Download the kit from arcadepatches.com, run it, and use the set it writes.
+
+| Game (`GAME=`) | Patch version used | Arcade ROM sets the kit needs | Discs the kit needs |
+|---|---|---|---|
+| Darkstalkers EX (`dstlkex`) | rc1 | `vampj` | none |
+| Street Fighter Alpha EX (`sfaex`) | rc5 | `sfzj` | none |
+| Street Fighter Alpha 2 EX (`sfa2ex`) | rc6 | `sfz2al` | PS2 Street Fighter Alpha Anthology (USA) |
+| Street Fighter Alpha 3 MAX (`sfa3max`) | rc2 | the Street Fighter Alpha 3 Upper kit's sets, plus `sfz3ugd.zip` | PS2 Alpha Anthology (USA) and Zero Fighter's Generation (Japan), NAOMI GD-ROM CHD of Zero 3 Upper, and the PSP disc of the game you build |
+| Super Street Fighter II EX (`ssf2ex`) | rc15 | `ssf2xj` | none |
+| Marvel Super Heroes EX (`mshex`) | rc2 | `mshj` | none |
+| Marvel Super Heroes vs. Street Fighter EX (`mshvsfex`) | rc7 | `mshvsfj` | none |
+| X-Men vs. Street Fighter EX (`xmvsfex`) | rc2 | `xmvsfj` | none |
+| Cyberbots EX (`cybotsex`) | see the kit | `cybotsj` | Saturn and PlayStation discs, as the kit says |
+| Final Fight EX (`ffex`) | see the kit | Final Fight arcade ROMs | Final Fight CD |
+| Night Warriors 2 Arrange (`nw2arr`) | rc6 | `vhunt2`, `vsav2`, `vsavj` | PS2 Vampire: Darkstalkers Collection (Japan) |
+| Vampire Savior Arrange (`vsav_arrange`) | rc7 | `vsavj`, `vsav2` | PS2 Vampire: Darkstalkers Collection (Japan) |
+| Darkstalkers Chronicle EX (`dstlkcex`) | rc1 | `vsav2`, `vsavj`, `vsav`, `vhunt2`, `vhuntj`, `vampj`, `qsound` | PS2 Vampire: Darkstalkers Collection (Japan) and PSP Vampire Chronicle: The Chaos Tower (Japan) (En,Ja) |
+
+This table is a summary; each kit's own readme is the authority on exactly which sets and discs it wants. Region and
+revision matter: the kit finds every ROM by its contents, so use the real MAME sets (for example Vampire Savior `vsav` is
+the 970519 set, not the Phoenix Edition `vsavd`), and a differing set is reported by name. Patch versions above are the
+ones the configuration was made for; a newer release candidate can change the files, so after updating a kit rebuild the
+set **and the game's translated code** (see below).
+
+### Building a patched game
+
+1. Run the kit: `python3 apply.py --rompath ROMS --out-dir OUTPUT` plus the disc arguments its readme lists. The output
+   folder holds `hbmame/`, `fbneo/` and `mister/` versions of the set.
+2. Put the set where the build expects it: `rom/<GAME>/` (a folder, or the set's zip). For most plain CPS-2 patches
+   the kit's zip is used as it is. CPS+ sets (SFA3 MAX, the Arrange games, Cyberbots EX, Chronicle EX) keep the added
+   program, graphics and sample files in a `plus/` part of the set, as `games/<GAME>/game.cfg` lists; the build tells you
+   which file is missing or has a different checksum.
+3. `make GAME=<id>` (see [docs/BUILDING.md](docs/BUILDING.md)), then for the Wii `GAME=<id> bash wii/build.sh`.
+4. Copy the set's zip to `sd:/cps2/rom/` and the game's `.dol` to `sd:/cps2/games/<id>.dol`. Games with a CD music pack
+   (Vampire Savior Arrange, Chronicle EX) also need the pack, for example `vampire_ex.cpk` from the kit's `mister` folder,
+   at `sd:/cps2/vampire_ex.cpk`.
+
+**Rebuilding after a patch update.** `make` only translates a game's code if `work/<id>/program.bin` is missing, so a
+new ROM zip with an old `program.bin` builds a game that runs stale code (symptoms: corrupted life bars, wrong text).
+Whenever a kit is updated, move `work/<id>/program.bin*` and `work/<id>/gen` aside before `make GAME=<id>`. To list
+games whose zip is newer than their program:
+
+```sh
+for z in rom/*/*.zip; do g=$(basename $(dirname $z)); p=work/$g/program.bin; [ -f "$p" ] && [ "$z" -nt "$p" ] && echo "STALE: $g"; done
+```
+
+Delete the old `<set>.gfxbase`, `.gfxext`, `.sndext` and `.warm` cache files from `sd:/cps2/rom/` when you replace a zip;
+the Wii rebuilds them on the next launch (the first run hitches while it does).
+
+## Playing the patched games on PC and Mac
+
+There are two ways.
+
+**1. Natively, with this project's desktop build (recommended).** The same recompiled game that runs on the Wii runs on
+macOS and Linux (Windows through WSL2 or a Linux machine):
+
+```sh
+make GAME=sfa3max run          # builds if needed, then plays windowed
+```
+
+Install the toolchain from [docs/BUILDING.md](docs/BUILDING.md) (on macOS: Command Line Tools, then
+`brew install cmake ninja sdl3 python`; SDL 3.4.16 or later), put the kit's set in `rom/<GAME>/`, and run the command with
+the game's id from the tables above. `make GAME=<id> explore` (about ten minutes) improves coverage of the game's code.
+`make collection` builds the front end with every game you have built beside it.
+
+**2. In an emulator, with the kit's own output.** Every kit writes sets for HBMAME and FBNeo:
+
+- *HBMAME* (Windows, macOS, Linux): copy the kit's `hbmame/<set>.zip` and `qsound.zip` (and the parent sets the kit names)
+  into HBMAME's `roms` folder and run `hbmame <set>`.
+- *FBNeo* (standalone on Windows, or the FBNeo core in RetroArch on macOS and Linux): use a build that includes the patch's
+  set names, and the kit's `fbneo/<set>.zip`.
+- *MiSTer*: copy the contents of the kit's `mister/` folder to the root of the SD card; the CPS+ games need its CPS+ core
+  and 128 MB SDRAM.
+
+Stock MAME does not run these sets. CPS+ sets (the MAX, Arrange and Chronicle ones) need HBMAME, a recent FBNeo or the
+MiSTer core.
+
 ## What you need
 
 - A Wii with the Homebrew Channel, and an SD or SDHC card (FAT32)
@@ -193,4 +276,14 @@ sounds if that file exists. Neither is in this repository. Without them the fron
 ## License and credits
 
 GPL-3.0, like the project it is built on. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-Recompiler and runtime by Tommy McLeroy. Cheat data: RetroArch libretro-database (FBNeo). Not affiliated with Capcom or Nintendo.
+
+- **Astro Arcade** (the Wii front end, Wii ports and this configuration): Rob (Astro-Plane).
+- **Arcade Patches** ([arcadepatches.com](https://arcadepatches.com)): the EX, MAX, Arrange and Chronicle patches and their
+  kits. The Street Fighter Alpha 3 MAX kit is by Steve Gordon. These are their work; this project only adds configuration
+  to run the sets the kits build.
+- **cps2recomp** recompiler and runtime: Tommy McLeroy ([tmcleroy/cps2recomp](https://github.com/tmcleroy/cps2recomp)).
+- **cheviman**: the Simpsons, TMNT and Out Runners decomps and ports. **Crowded Street**: 3SX / 3s-decomp.
+- MAME authors; superctr and Valley Bell (QSound); Aaron Giles (ymfm); jotego (jtcps2); Loic Petit; superzazu (Z80);
+  devkitPro and libogc; cheat data from RetroArch libretro-database (FBNeo).
+
+Not affiliated with Capcom or Nintendo.
