@@ -1,6 +1,6 @@
 # Astro Arcade
 
-**A multi-system decomp front end for the Nintendo Wii.** 60fps, no framedrops, no emulation. 
+**A multi-system decomp front end for the Nintendo Wii.** 60fps and no emulation. 
 The goal of this project is to bring an accurate arcade experience at home since Wii's are cheap and plentiful.
 Games are statically recompiled using available decomps and recomps to the Wii's native
 PowerPC code. The Astro Arcade frontend helps you list, configure and launch your recompiled games.
