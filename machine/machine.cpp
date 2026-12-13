@@ -763,6 +763,11 @@ uint16_t Machine::ReadRegister(uint32_t address) {
     if (address >= 0x708000 && address < 0x710000) {
         return Word(&objectRam[(m_objectBank ^ 1) * 0x2000 + (address & 0x1FFE)]);
     }
+    if (cpsPlus && address >= 0x700000 && address < 0x708000) {
+        // (CPS+: the object memory the 0x700000 writes go to reads back there too; Darkstalkers Chronicle EX's added scenes copy
+        // their sprites from it, and read as nothing they were left off the screen)
+        return Word(&objectRam[m_objectBank * 0x2000 + (address & 0x1FFE)]);
+    }
     if ((address & ~0x4000u) >= 0x800140 && (address & ~0x4000u) < 0x800180) {
         // The CPS-B chip: a 16 x 16 multiplier, and the raster counters
         const unsigned index = (address & 0x3E) / 2;

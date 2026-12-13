@@ -38,32 +38,41 @@ BLURBS["ffex"] = dict(BLURBS["ffight"], desc="Final Fight with the Sega CD openi
 BLURBS["cybotsex"] = dict(BLURBS.get("cybots", {}), desc="Cyberbots with a story mode, a new English dub and extra arcade content added to the CPS-2 fighter.")
 YEARS["cybotsex"] = YEARS.get("cybots", 1995)
 
-BLURBS["mshex"] = dict(BLURBS.get("msh", {}), desc="Marvel Super Heroes with a free-play Console mode, 13 fighters including Doctor Doom, Thanos and Anita, and four colors each.")
+BLURBS["mshex"] = dict(BLURBS.get("msh", {}), desc="Marvel Super Heroes EX adds a free-play Console mode (Versus, Training), 13 playable fighters including Doctor Doom, Thanos and Anita, and four colors each. Arcade Patches rc2.")
 YEARS["mshex"] = YEARS.get("msh", 1995)
 
-BLURBS["dstlkex"] = dict(BLURBS.get("dstlk", {}), desc="Darkstalkers with a Console mode, playable Huitzil and Pyron, restored animations and eight palettes per fighter.")
+BLURBS["dstlkex"] = dict(BLURBS.get("dstlk", {}), desc="Darkstalkers: The Night Warriors EX adds a Console mode (Arcade, Versus, Training), playable Huitzil and Pyron, and eight palettes for every fighter. Arcade Patches rc1.")
 YEARS["dstlkex"] = YEARS.get("dstlk", 1994)
 
-BLURBS["mshvsfex"] = dict(BLURBS.get("mshvsf", {}), desc="Marvel vs. Street Fighter with Norimaro, Cyber-Akuma and Apocalypse, hidden fighters on Start, any two-fighter team, extra colors and a Console mode.")
+BLURBS["mshvsfex"] = dict(BLURBS.get("mshvsf", {}), desc="Marvel Super Heroes vs. Street Fighter EX adds Norimaro, Cyber-Akuma and Apocalypse, any two fighters as a team, hidden versions on Start, extra colors and speeds, and a Console mode. Arcade Patches rc7.")
 YEARS["mshvsfex"] = YEARS.get("mshvsf", 1997)
 
-BLURBS["sfaex"] = dict(BLURBS.get("sfa", {}), desc="Street Fighter Alpha with Akuma, Dan, M. Bison and Random, six colors each, a Console mode with training, Dramatic Battle and survival, and extra speeds.")
+BLURBS["sfaex"] = dict(BLURBS.get("sfa", {}), desc="Street Fighter Alpha EX adds Akuma, Dan, M. Bison and Random to the select screen with six colors each, plus a Console mode with Versus, Training, Dramatic Battle and Survival. Arcade Patches rc5.")
 YEARS["sfaex"] = YEARS.get("sfa", 1995)
 
-BLURBS["sfa2ex"] = dict(BLURBS.get("sfz2al", {}), desc="Street Fighter Alpha 2 with Cammy and Random, EX Akuma and EX Cammy, every secret unlocked, and a Console mode with training, Dramatic Battle and survival.")
+BLURBS["sfa2ex"] = dict(BLURBS.get("sfz2al", {}), desc="Street Fighter Alpha 2 EX adds Cammy and Random, EX Akuma and EX Cammy, every secret unlocked from the start, and a Console mode with Training, Dramatic Battle and Survival. Arcade Patches rc6.")
 YEARS["sfa2ex"] = YEARS.get("sfz2al", 1996)
 
-BLURBS["ssf2ex"] = dict(BLURBS.get("ssf2t", {}), desc="Super Turbo with Akuma, Shin Akuma and Ten Akuma, a random select, the bonus stages back, extra colors for everyone, and a Console mode with versus and training.")
+BLURBS["ssf2ex"] = dict(BLURBS.get("ssf2t", {}), desc="Super Street Fighter II EX adds Akuma, Shin Akuma and Ten Akuma, a random select, the bonus stages, two extra colors per fighter, modern move names and a Console mode. Arcade Patches rc15.")
 YEARS["ssf2ex"] = YEARS.get("ssf2t", 1994)
 
-BLURBS["xmvsfex"] = dict(BLURBS.get("xmvsf", {}), desc="X-Men vs. Street Fighter with a playable Apocalypse, Akuma on the select screen, extra colors for everyone, restored English text, and a Console mode with versus and training.")
+BLURBS["xmvsfex"] = dict(BLURBS.get("xmvsf", {}), desc="X-Men vs. Street Fighter EX keeps the arcade tag-team game and adds a home-version style Console mode with Versus and Training, a playable Apocalypse, Akuma, extra colors and English text. Arcade Patches rc2.")
 YEARS["xmvsfex"] = YEARS.get("xmvsf", 1996)
 
-BLURBS["nw2arr"] = dict(BLURBS.get("vhunt2", {}), desc="Vampire Hunter 2 with Jedah, Lilith, Q-Bee, B.B. Hood and Dee, the Arrange edition's game system, and a NIGHTMARE difficulty.")
+BLURBS["nw2arr"] = dict(BLURBS.get("vhunt2", {}), desc="Night Warriors 2 Arrange backports the PS2 collection's Arrange edition of Vampire Hunter 2: playable Jedah, Lilith, Q-Bee, B.B. Hood and Dee, the Arrange system and NIGHTMARE difficulty. Arcade Patches rc6.")
 YEARS["nw2arr"] = YEARS.get("vhunt2", 1997)
+BLURBS["vsav_arrange"] = dict(BLURBS.get("vsavj", {}), desc="Vampire Savior Arrange backports the Arrange edition from the PS2 collection: Donovan, Huitzil, Pyron and Dee return to the roster, with the Arrange game changes and a roulette select. Arcade Patches rc7.")
+YEARS["vsav_arrange"] = YEARS.get("vsavj", 1997)
 
 YEARS["mvscu"] = YEARS["mvsc"]
 if "mvsc" in BLURBS: BLURBS["mvscu"] = BLURBS["mvsc"]
 
 YEARS["mvsca"] = YEARS["mvsc"]
 if "mvsc" in BLURBS: BLURBS["mvsca"] = BLURBS["mvsc"]
+
+BLURBS["cybotsex"]["desc"] = "Cyberbots EX adds a story mode, extra arcade content and an English dub to the CPS-2 mech fighter, built from the Saturn and PlayStation versions. Arcade Patches fan patch."
+BLURBS["ffex"]["desc"] = "Final Fight EX adds the Sega CD opening and extended ending as arcade scenes, the arranged CD soundtrack and a hidden stage select. Arcade Patches fan patch."
+BLURBS["sfa3max"] = dict(BLURBS.get("sfa3", {}), desc="Street Fighter Alpha 3 MAX brings Eagle, Maki, Yun and Ingrid to the arcade game with their endings and voices, the PSP's life bar colors and special round intros. Arcade Patches rc2.")
+YEARS["sfa3max"] = YEARS.get("sfa3", 1998)
+BLURBS["dstlkcex"] = dict(BLURBS.get("dstlk", {}), desc="Darkstalkers Chronicle EX puts all five Darkstalkers arcade games in one: each with its own stages, music, endings and fighters, with the collection's recorded scenes and music. Arcade Patches rc1.")
+YEARS["dstlkcex"] = 1994

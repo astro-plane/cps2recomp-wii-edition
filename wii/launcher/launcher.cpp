@@ -12,6 +12,8 @@
 #include <ogc/es.h>
 #include <ogc/lwp_watchdog.h>
 #include <ogc/usb.h>
+#include <network.h>
+#include <errno.h>
 #define g_last wa_g_last // (the audio file has a g_last of its own)
 #include "../wii_audio.cpp"
 #undef g_last
@@ -31,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <ctime>
 #include <string>
 #include <vector>
@@ -468,6 +471,8 @@ struct Img {
 static Img g_logo, g_shot[4];
 static int g_shots;
 static int g_artFor = -1, g_artStep, g_artWait;
+static bool g_artNew;       // (a different game was chosen: the pictures start from the first, after a pause)
+static unsigned g_artSince; // (the frame it was chosen at)
 
 static void FreeImg(Img &im) {
     free(im.buf);
@@ -551,6 +556,7 @@ static void ArtStep(int game) {
         g_shots = 0;
         g_artFor = game;
         g_artStep = 0;
+        g_artNew = true;
         g_artWait = 4; // (a pause before decoding: scrolling through the list stays smooth)
         return;
     }
@@ -730,7 +736,7 @@ static int g_last = -1;
 static int g_theme = 0; // index into kThemes: 0 Crimson-Violet (default)
 static const int kNumThemes = 22; // (the first five are the original cabinet palettes; the rest come from the HTML frontends)
 
-static bool g_music = false, g_sfx = true, g_aup;
+static bool g_music = true, g_sfx = true, g_aup;
 static void ReadCfg() {
     char line[200];
     if (FILE *f = fopen(HP("/cps2.cfg"), "r")) {
@@ -752,7 +758,7 @@ static void ReadCfg() {
                 for (int i = 0; i < kNumGames; i++)
                     if (!strcmp(kGames[i].id, id)) g_fav[i] = true;
             } else if (!strncmp(line, "music = ", 8)) {
-                /* (no menu music any more) */
+                g_music = atoi(line + 8) != 0;
             } else if (!strncmp(line, "sfx = ", 6)) {
                 g_sfx = atoi(line + 6) != 0;
             } else if (!strncmp(line, "theme = ", 8)) {
@@ -776,6 +782,46 @@ static volatile bool g_mplay, g_mstop;
 static bool g_mthrOn;
 static lwp_t g_mthr;
 static volatile int g_mcb;
+// The menu music held whole in memory (read once, on the splash screen), so that playing it never waits for the card: at the top of the
+// second memory, given back before a game starts
+static u8 *g_mmem;
+static size_t g_mmemN, g_mmemAt;
+static void *g_mmemOldHi;
+static void MusicPreload() {
+    if (!g_music || g_mmem) return;
+    FILE *f = fopen(HP("/theme.pcm"), "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f) & ~3L;
+    fseek(f, 0, SEEK_SET);
+    u8 *hi = (u8 *)((u32)SYS_GetArena2Hi() & ~31u);
+    u8 *at = hi - (((size_t)n + 31) & ~31u);
+    if (n < 4 || at < (u8 *)SYS_GetArena2Lo() + 30 * 1024 * 1024) { // (not if the games' own memory would be short of it)
+        fclose(f);
+        Log("music: not preloaded (no room)");
+        return;
+    }
+    size_t got = 0;
+    while (got < (size_t)n) {
+        const size_t r = fread(at + got, 1, std::min<size_t>(262144, (size_t)n - got), f);
+        if (!r) break;
+        got += r;
+    }
+    fclose(f);
+    if (got < 4) return;
+    g_mmemOldHi = SYS_GetArena2Hi();
+    SYS_SetArena2Hi(at);
+    g_mmem = at;
+    g_mmemN = got & ~3u;
+    g_mmemAt = 0;
+    Log("music: theme.pcm in memory");
+}
+// (the thread is stopped first: AudioDown)
+static void MusicRelease() {
+    if (!g_mmem) return;
+    SYS_SetArena2Hi(g_mmemOldHi);
+    g_mmem = nullptr;
+}
 static void Sfx(int i) {
 #ifdef HAVE_SFX
     if (!g_sfx || !g_aup || i < 0 || i > 9) return;
@@ -797,16 +843,24 @@ static void *MixThread(void *) {
     int mn = 0, mat = 0; // bytes held in mb, and the read position
     static s16 mix[kMixFrames * 2];
     while (!g_mstop) {
-        if (AudioRing() >= 3072) { usleep(3000); continue; }
+        if (AudioRing() >= 3072) { usleep(8000); continue; } // (the ring holds ~96 ms; a mix is 10 ms: no need to look more often)
         const bool music = g_mplay && g_music;
-        if (music && !f) {
+        if (music && !f && !g_mmem) {
             f = fopen(HP("/theme.pcm"), "rb");
             Log(f ? "music: theme.pcm open" : "music: cannot open theme.pcm");
             if (!f) g_mplay = false;
         }
+        int act[10], na = 0; // (the menu sounds playing in this mix: the others are not looked at per sample)
+        for (int v = 0; v < 10; v++)
+            if (g_sv[v].d && g_sv[v].pos < (float)g_sv[v].n) act[na++] = v;
         for (int i = 0; i < kMixFrames; i++) {
             int l = 0, r = 0;
-            if (music && f) {
+            if (music && g_mmem) {
+                if (g_mmemAt + 4 > g_mmemN) g_mmemAt = 0;
+                l = (*(const s16 *)(g_mmem + g_mmemAt) * 100) >> 7;
+                r = (*(const s16 *)(g_mmem + g_mmemAt + 2) * 100) >> 7;
+                g_mmemAt += 4;
+            } else if (music && f) {
                 if (mat + 4 > mn) { // the next block of the file, from the top again at its end
                     size_t got = fread(mb, 1, kMusBuf, f);
                     if (got < 4) { fseek(f, 0, SEEK_SET); got = fread(mb, 1, kMusBuf, f); }
@@ -814,12 +868,13 @@ static void *MixThread(void *) {
                     mat = 0;
                 }
                 if (mat + 4 <= mn) {
-                    l = (int)(*(const s16 *)(mb + mat) * 0.78f);
-                    r = (int)(*(const s16 *)(mb + mat + 2) * 0.78f);
+                    l = (*(const s16 *)(mb + mat) * 100) >> 7; // (x 0.78, in integers)
+                    r = (*(const s16 *)(mb + mat + 2) * 100) >> 7;
                     mat += 4;
                 }
             }
-            for (int v = 0; v < 10; v++) {
+            for (int a = 0; a < na; a++) {
+                const int v = act[a];
                 const int n = g_sv[v].n;
                 const float p = g_sv[v].pos;
                 if (p < n && g_sv[v].d) {
@@ -853,9 +908,10 @@ static void AudioDown() {
     if (g_mthrOn) LWP_JoinThread(g_mthr, nullptr);
     g_mthrOn = false;
     AudioClose();
+    MusicRelease();
     g_aup = false;
 }
-static void MusicStart() { g_music = false; g_mplay = false; } // (the menu music is gone; the menu sounds stay)
+static void MusicStart() { g_mplay = g_music; } // (the menu music: theme.pcm, if it is on the card and the setting is on)
 static void MusicStop() { g_mplay = false; }
 static void WriteCfg() {
     if (FILE *f = fopen(HP("/cps2.cfg"), "w")) {
@@ -899,6 +955,14 @@ static bool Installed(int i) {
     snprintf(path, sizeof path, HP("/games/%s.dol"), kGames[i].id);
     struct stat st;
     if (stat(path, &st) != 0) return false;
+    if (!strcmp(kGames[i].id, "3sx")) { // (not a ROM set: the player's own disc file, copied to cps2/3sx/)
+        snprintf(path, sizeof path, HP("/3sx/SF33RD.AFS"));
+        return stat(path, &st) == 0;
+    }
+    if (!strcmp(kGames[i].id, "aleste") || !strcmp(kGames[i].id, "metalgear") || !strcmp(kGames[i].id, "metalgear2") || !strcmp(kGames[i].id, "aleste2") || !strcmp(kGames[i].id, "mrghost")) { // (the player's own MSX ROM)
+        snprintf(path, sizeof path, HP("/rom/%s.rom"), kGames[i].id);
+        return stat(path, &st) == 0;
+    }
     if (!strcmp(kGames[i].id, "simpsons") || !strcmp(kGames[i].id, "tmnt") || !strcmp(kGames[i].id, "outrunners")) { // (not a ROM folder: the asset pack made from the ROM set on a computer)
         snprintf(path, sizeof path, HP("/%s.assets"), kGames[i].id);
         return stat(path, &st) == 0;
@@ -925,9 +989,9 @@ static void *ArenaAlloc(u32 n) {
 // ---------------------------------------------------------------- the screens
 
 static std::vector<int> g_list;
-static const int kTabs = 6;
-static int g_tab; // 0 all, 1 CPS-1, 2 CPS-2, 3 Konami, 4 Sega, 5 favourites
-static const int kRows = 8; // game rows on screen
+static const int kTabs = 8;
+static int g_tab; // 0 all, 1 CPS-1, 2 CPS-2, 3 CPS-3, 4 Konami, 5 Sega, 6 favourites
+static const int kRows = 7; // game rows on screen (the list's box runs from the snapshot window's top edge to its bottom)
 static int g_sel, g_top;
 static int g_installedCount;
 static bool g_inst[kNumGames];
@@ -953,14 +1017,13 @@ static int g_toastT;
 static void Rebuild(int keep = -1) {
     g_list.clear();
     for (int i = 0; i < kNumGames; i++) {
-        if (g_tab == 1 && kGames[i].cps != 1) continue;
-        if (g_tab == 2 && kGames[i].cps != 2) continue;
-        if (g_tab == 3 && kGames[i].cps != 3) continue;
-        if (g_tab == 4 && kGames[i].cps != 4) continue;
-        if (g_tab == 5 && !g_fav[i]) continue;
+        static const int tabCps[kTabs] = {0, 1, 2, 5, 3, 4, 6, 0}; // (the system each tab shows; 0: any)
+        if (g_tab >= 1 && g_tab <= 6 && kGames[i].cps != tabCps[g_tab]) continue;
+        if (g_tab == 7 && !g_fav[i]) continue;
+        if (!g_inst[i]) continue; // (a game that is not on the card is not listed)
         g_list.push_back(i);
     }
-    std::stable_sort(g_list.begin(), g_list.end(), [](int a, int b) { return g_inst[a] > g_inst[b]; });
+    std::stable_sort(g_list.begin(), g_list.end(), [](int a, int b) { return strcasecmp(kGames[a].name, kGames[b].name) < 0; }); // (alphabetical)
     g_sel = 0;
     for (size_t k = 0; k < g_list.size(); k++)
         if ((int)g_list[k] == keep) g_sel = (int)k;
@@ -1247,8 +1310,85 @@ static void DrawBattery(float x, float y, const char *tag, int bars, Col barCol)
     Rect(bx + 22, y + 4, 2, 4, th.muted);
 }
 
+// the console's network (for online play and the updater): started once in the background after the splash, polled each frame without
+// waiting; shut down before a game starts (the game's program takes over all memory)
+static int g_net;            // 0 not started, 1 connecting, 2 connected, 3 failed
+static u32 g_netIp;          // the address the console was given (host order), when connected
+static unsigned g_netAt;     // frame of the last start or failure
+static int g_netTries;
+static void NetStop() {
+    if (g_net != 0) net_deinit();
+    g_net = 0;
+    g_netIp = 0;
+    g_netTries = 0; // (so that it comes up again if the game did not start)
+}
+static void NetPoll() {
+    if (g_net == 0 && g_frame > 30 && g_netTries < 3) { // (a few tries: the access point can take a moment)
+        g_netTries++;
+        g_netAt = g_frame;
+        g_net = net_init_async(nullptr, nullptr) == 0 ? 1 : 3;
+        if (g_net == 3) { net_deinit(); }
+    } else if (g_net == 1) {
+        const s32 st = net_get_status();
+        if (st != -EBUSY) {
+            g_netIp = st == 0 ? (u32)net_gethostip() : 0;
+            g_net = g_netIp ? 2 : 3;
+            g_netAt = g_frame;
+            char nb[96];
+            snprintf(nb, sizeof nb, "network: %s (status %d, address %u.%u.%u.%u)", g_net == 2 ? "connected" : "not connected", (int)st,
+                     (g_netIp >> 24) & 255, (g_netIp >> 16) & 255, (g_netIp >> 8) & 255, g_netIp & 255);
+            Log(nb);
+            if (g_net == 3) net_deinit();
+        }
+    } else if (g_net == 3 && g_netTries < 3 && g_frame - g_netAt > 1800) { // (half a minute on: again)
+        g_net = 0;
+    }
+}
+
+// storage and network glyphs (left of the controller batteries): SD card, USB stick, Wi-Fi. SD and USB light up when that card or stick is
+// mounted (looked at every couple of seconds); Wi-Fi shows the network's real state (NetPoll)
+static bool g_hasSd, g_hasUsb;
+static void DrawStatus() {
+    const CabTheme &th = T();
+    if (g_frame % 120 == 1 || g_frame < 2) {
+        struct stat st;
+        g_hasSd = stat("sd:/", &st) == 0;
+        g_hasUsb = stat("usb:/", &st) == 0;
+    }
+    Panel(15, 18, 287, 30, th.sub, th.sub, th.subB, 7);
+    const bool sdHome = !strcmp(g_dev, "sd:");
+    // Wi-Fi: four rising bars, all lit when the console has an address; climbing while it connects; dim when it has none
+    NetPoll();
+    {
+        const float x = 28, y = 27;
+        const int lit = g_net == 2 ? 4 : g_net == 1 ? 1 + (int)((g_frame / 15) % 4) : 0;
+        for (int i = 0; i < 4; i++) Rect(x + i * 5, y + 12 - (3 + i * 3), 3, 3 + i * 3, i < lit ? th.act : th.div);
+        Text(x + 25, y + 3, 9, g_net == 2 ? th.ink : th.muted, g_net == 2 ? "ONLINE" : g_net == 1 ? "WI-FI..." : "OFFLINE");
+    }
+    // SD card: a card with its corner cut and contact lines
+    {
+        const float x = 108, y = 25;
+        const Col c = g_hasSd ? th.act : th.div;
+        Panel(x, y, 13, 17, c, c, th.panelB, 2);
+        Rect(x + 8, y, 5, 3, th.sub); // the cut corner
+        for (int i = 0; i < 3; i++) Rect(x + 3 + i * 3, y + 9, 2, 6, th.sub);
+        Text(x + 19, y + 4, 9, g_hasSd ? th.ink : th.muted, sdHome && g_hasSd ? "SD IN USE" : "SD");
+    }
+    // USB stick: a plug with two pins on a body
+    {
+        const float x = 200, y = 28;
+        const Col c = g_hasUsb ? th.act : th.div;
+        Panel(x, y + 2, 9, 9, c, c, th.panelB, 2); // the plug
+        Rect(x + 2, y + 4, 2, 5, th.sub);
+        Rect(x + 5, y + 4, 2, 5, th.sub);
+        Panel(x + 9, y, 14, 13, c, c, th.panelB, 3); // the body
+        Text(x + 29, y + 2, 9, g_hasUsb ? th.ink : th.muted, !sdHome && g_hasUsb ? "USB IN USE" : "USB");
+    }
+}
+
 static void DrawHeader() {
     const CabTheme &th = T();
+    DrawStatus();
     // 4-player controller batteries + clock (right side)
     Panel(308, 18, 204, 30, th.sub, th.sub, th.subB, 7);
     DrawBattery(315, 27, "P1", BatBars(0), th.act);
@@ -1278,26 +1418,39 @@ static void DrawHeader() {
 
 static void DrawTabs() {
     const CabTheme &th = T();
-    static const char *names[kTabs] = {"ALL", "CPS1", "CPS2", "KONAMI", "SEGA", "FAV"};
-    Panel(15, 41, 274, 361, th.panelT, th.panelT, th.panelB, 10);
-    // the tabs share the whole row, each as wide as its name
-    const float room = 258, gap = 3;
-    float pad = 9;
-    float fs = 10, total = 0, tw[kTabs];
-    for (int pass = 0; pass < 3; pass++) {
-        total = gap * (kTabs - 1);
-        for (int i = 0; i < kTabs; i++) { tw[i] = TextW(names[i], fs) + 2 * pad; total += tw[i]; }
-        if (total <= room) break;
-        if (pass == 0) fs = 9; else pad = 5;
-    }
-    float x = 23 + (room - std::min(total, room)) / 2;
+    static const char *names[kTabs] = {"ALL", "CPS1", "CPS2", "CPS3", "KONAMI", "SEGA", "MSX", "FAV"};
+    Panel(15, 66, 274, 336, th.panelT, th.panelT, th.panelB, 10); // (top and bottom edges as the snapshot window's and the box below it)
+    // the tabs keep their size and run on past the box, where they are cut off (a part of one shows that there are more); the row glides
+    // along as L and R move the choice, so that the chosen tab and a little of its neighbours show
+    const float boxL = 23, boxW = 258, gap = 3, pad = 8, fs = 10, ty0 = 74, peek = 14;
+    float tw[kTabs], tx[kTabs], total = 0;
     for (int i = 0; i < kTabs; i++) {
-        const bool on = i == g_tab;
-        Panel(x, 49, tw[i], 22, on ? th.act : th.sub, on ? th.act : th.sub, on ? th.act : th.subB, 5);
-        TextC(x + tw[i] / 2, 49 + (22 - fs) / 2 - 1, fs, on ? th.actText : th.muted, names[i]);
-        x += tw[i] + gap;
+        tw[i] = TextW(names[i], fs) + 2 * pad;
+        tx[i] = total;
+        total += tw[i] + gap;
     }
-    Rect(23, 76, 258, 2, th.div);
+    total -= gap;
+    static float cur, want;
+    {
+        const float lo = tx[g_tab] - (g_tab > 0 ? peek : 0);                                   // (the chosen tab's left edge, with a bit of the one before)
+        const float hi = tx[g_tab] + tw[g_tab] + (g_tab < kTabs - 1 ? peek : 0) - boxW;        // (its right edge, with a bit of the next)
+        if (want > lo) want = lo;
+        if (want < hi) want = hi;
+        want = std::max(0.0f, std::min(want, std::max(0.0f, total - boxW)));
+        const float d = want - cur;
+        cur = std::fabs(d) < 0.4f ? want : cur + d * 0.22f; // (a short glide, about a quarter of a second)
+    }
+    const float f = (float)g_rmode->efbHeight / 480.0f;
+    GX_SetScissor((u32)boxL, (u32)(f * (ty0 - 6)), (u32)boxW, (u32)(f * 34)); // (taller than the tabs: their border and glow reach past them; only the sides are cut)
+    for (int i = 0; i < kTabs; i++) {
+        const float x = boxL + tx[i] - cur;
+        if (x + tw[i] < boxL || x > boxL + boxW) continue;
+        const bool on = i == g_tab;
+        Panel(x, ty0, tw[i], 22, on ? th.act : th.sub, on ? th.act : th.sub, on ? th.act : th.subB, 5);
+        TextC(x + tw[i] / 2, ty0 + (22 - fs) / 2 - 1, fs, on ? th.actText : th.muted, names[i]);
+    }
+    GX_SetScissor(0, 0, g_rmode->fbWidth, g_rmode->efbHeight);
+    Rect(23, 101, 258, 2, th.div);
     char b[24];
     snprintf(b, sizeof b, "%02d/%02d", g_list.empty() ? 0 : g_sel + 1, (int)g_list.size());
     TextR(281, 386, 10, th.muted, b);
@@ -1305,7 +1458,7 @@ static void DrawTabs() {
 
 static void DrawList() {
     const CabTheme &th = T();
-    const float x = 23, y0 = 82, w = 250, rh = 37;
+    const float x = 23, y0 = 107, w = 250, rh = 37;
     if (g_list.empty()) {
         TextC(x + w / 2, y0 + 60, 13, th.rowT, "NO FAVOURITES YET");
         TextC(x + w / 2, y0 + 80, 11, th.muted, "PRESS Y ON A GAME");
@@ -1328,7 +1481,7 @@ static void DrawList() {
         char sub[64];
         snprintf(sub, sizeof sub, "%s  %s", g.year ? std::to_string(g.year).c_str() : "----", g.genre);
         Text(tx, y + 19, 9, on ? th.actSub : th.muted, Fit(sub, 9, w - 88).c_str());
-        const char *sys = g.cps == 1 ? "CPS1" : g.cps == 3 ? "KONAMI" : g.cps == 4 ? "SEGA" : "CPS2";
+        const char *sys = g.cps == 1 ? "CPS1" : g.cps == 3 ? "KONAMI" : g.cps == 4 ? "SEGA" : g.cps == 5 ? "CPS3" : g.cps == 6 ? "MSX2" : "CPS2";
         const float pw = PillW(sys, 9);
         Col pf, pt, pb;
         if (on) { pf = 0x1b1721ff; pt = 0xf3f1e8ff; pb = 0xffffff66; }
@@ -1353,8 +1506,15 @@ static void DrawScreenBox(int gi) {
     Panel(x - 4, y - 4, w + 8, h + 8, th.panelT, Alpha(th.shell, 0xcc), th.panelB, 10);
     Rect(x, y, w, h, 0x000000ff);
     if (g_shots > 0) {
-        const int phase = (g_frame / 200) % g_shots;
-        const int into = g_frame % 200;
+        if (g_artNew) {
+            g_artNew = false;
+            g_artSince = g_frame;
+        }
+        // the pictures stay on the first for a second and a half after a game is chosen (90 frames), then change every 200 frames
+        const unsigned held = g_frame - g_artSince;
+        const unsigned t = held < 90 ? 0 : held - 90;
+        const int phase = (t / 200) % g_shots;
+        const int into = t % 200;
         ImageFit(g_shot[phase], x, y, w, h);
         if (g_shots > 1 && into > 170) ImageFit(g_shot[(phase + 1) % g_shots], x, y, w, h, (into - 170) * 255 / 30);
     } else {
@@ -1370,7 +1530,7 @@ static void DrawScreenBox(int gi) {
         Image(g_logo, x + 8, y + h - g_logo.h * s - 4, g_logo.w * s, g_logo.h * s);
     }
     const Game &g = kGames[gi];
-    Pill(x + 6, y + 6, g.cps == 1 ? "CPS-1" : g.cps == 3 ? "KONAMI" : g.cps == 4 ? "SEGA" : "CPS-2", th.act, th.actText, 10);
+    Pill(x + 6, y + 6, g.cps == 1 ? "CPS-1" : g.cps == 3 ? "KONAMI" : g.cps == 4 ? "SEGA" : g.cps == 5 ? "CPS-3" : g.cps == 6 ? "MSX2" : "CPS-2", th.act, th.actText, 10);
     char b[48];
     snprintf(b, sizeof b, "%s  %sP", g.year ? std::to_string(g.year).c_str() : "----", g.players);
     const float bw = PillW(b, 10);
@@ -1392,7 +1552,7 @@ static void DrawCard(int gi) {
     PillB(x + w - 108, y + 7, 98, 18, "INST. CARD", th.acc2, th.light ? 0xffffffff : 0x1c1a03ff, 0, 9);
     Rect(x + 10, y + 29, w - 20, 2, th.div);
     char b[48];
-    snprintf(b, sizeof b, "%s  *  %s  *  %sP", g.year ? std::to_string(g.year).c_str() : "----", g.cps == 3 ? "KONAMI" : g.cps == 4 ? "SEGA" : g.cps == 1 ? "CPS1" : "CPS2", g.players);
+    snprintf(b, sizeof b, "%s  *  %s  *  %sP", g.year ? std::to_string(g.year).c_str() : "----", g.cps == 3 ? "KONAMI" : g.cps == 4 ? "SEGA" : g.cps == 5 ? "CPS3" : g.cps == 1 ? "CPS1" : g.cps == 6 ? "MSX2" : "CPS2", g.players);
     Text(x + 12, y + 35, 9, th.muted, b);
     const int nb = Buttons(g);
     const float dx = x + 10, dy = y + 54;
@@ -1466,11 +1626,11 @@ static void DrawMoves(int gi) {
     const Game &g = kGames[gi];
     Dim(th.light ? 0x0f141cc0 : 0x000000c8);
     Panel(110, 84, 420, 300, th.panel, Mix(th.panel, th.shell, 128), th.act, 8);
-    Pill(124, 96, g.cps == 1 ? "CPS-1 HARDWARE" : g.cps == 3 ? "KONAMI HARDWARE" : g.cps == 4 ? "SEGA MULTI 32 HARDWARE" : "CPS-2 HARDWARE", th.act, th.actText, 10);
+    Pill(124, 96, g.cps == 1 ? "CPS-1 HARDWARE" : g.cps == 3 ? "KONAMI HARDWARE" : g.cps == 4 ? "SEGA MULTI 32 HARDWARE" : g.cps == 5 ? "CPS-3 HARDWARE" : g.cps == 6 ? "MSX2 HARDWARE" : "CPS-2 HARDWARE", th.act, th.actText, 10);
     char b[96];
     snprintf(b, sizeof b, "%s  (%s)", g.name, g.year ? std::to_string(g.year).c_str() : "----");
     Text(124, 116, 18, th.ink, Fit(b, 18, 392).c_str());
-    Text(124, 140, 10, th.muted, g.cps == 1 ? "68000  *  YM2151 + OKI MSM6295" : g.cps == 3 ? "053248 CPU  *  Z80 + YM2151 + K053260" : g.cps == 4 ? "NEC V70  *  Z80 + YM3438 + MultiPCM" : "68000 @ 16MHz  *  Z80 + QSound");
+    Text(124, 140, 10, th.muted, g.cps == 1 ? "68000  *  YM2151 + OKI MSM6295" : g.cps == 3 ? "053248 CPU  *  Z80 + YM2151 + K053260" : g.cps == 4 ? "NEC V70  *  Z80 + YM3438 + MultiPCM" : g.cps == 5 ? "SH-2 @ 25MHz  *  CPS-3 PCM sound" : g.cps == 6 ? "Z80 @ 3.58MHz  *  V9938 + PSG" : "68000 @ 16MHz  *  Z80 + QSound");
     float y = Wrap(124, 160, 392, 12, 16, th.rowT, g.desc, 4) + 6;
     Text(124, y, 11, th.act, "SIGNATURE COMMANDS");
     y += 20;
@@ -1661,32 +1821,111 @@ static void DrawAlign() {
     TextC(320, 316, 11, 0x94a3b8ff, H("D-PAD: MOVE     {y}: RESET     {a} OR {b}: DONE"));
 }
 
+// ---- credits: the second page of the settings (R or + flips to it, B or R/L flips back)
+static int g_testPage;   // 0 settings, 1 credits
+static int g_credTop;    // first line shown
+struct CreditLine { char kind; const char *txt; };   // 'h' heading, 't' text (wrapped to the panel), ' ' blank
+static const CreditLine kCredits[] = {
+    {'h', "ASTRO ARCADE"},
+    {'t', "The Astro Arcade front end and its Wii builds: launcher, menus, settings and controllers."},
+    {'t', "The CPS-1, CPS-2 and CPS+ ports to the Wii."},
+    {'t', "The Simpsons and TMNT ports to the Wii."},
+    {'t', "By Rob (Astro-Plane)."},
+    {' ', ""},
+    {'h', "ARCADE PATCHES (arcadepatches.com)"},
+    {'t', "The fan patches behind the EX, MAX and Arranged games, and every other patched set from the site: Street Fighter Alpha EX, Alpha 2 EX and Alpha 3 MAX, Night Warriors 2 Arrange, Vampire Savior Arrange, Cyberbots EX and the rest."},
+    {'t', "Alpha 3 MAX reconstruction kit: Steve Gordon."},
+    {' ', ""},
+    {'h', "THE ARCADE PORTS THIS IS BUILT ON"},
+    {'t', "CPS recompiler and runtime (cps2recomp): Tommy McLeroy."},
+    {'t', "The Simpsons, TMNT and Out Runners decompilations and ports: cheviman."},
+    {'t', "Street Fighter III: 3rd Strike (3SX), from 3s-decomp: Crowded Street."},
+    {' ', ""},
+    {'h', "THANKS TO"},
+    {'t', "MAME: the CPS-2 cipher (Andreas Naive, Nicola Salmoria, Paul Leaman, Charles MacDonald) and its CPS-1 and CPS-2 hardware documentation."},
+    {'t', "QSound: superctr and Valley Bell. YM2151: ymfm by Aaron Giles."},
+    {'t', "CPS-2 timing: jotego (jtcps2) and Loic Petit's DL-1827 study."},
+    {'t', "Cheat data: the RetroArch libretro-database (FBNeo)."},
+    {'t', "Z80 core: superzazu (MIT)."},
+    {'t', "Wii homebrew: devkitPro and libogc."},
+    {' ', ""},
+    {'h', "NOT AFFILIATED"},
+    {'t', "Not affiliated with Capcom, Konami, Sega, Compile, Nintendo or any publisher. All games and characters belong to their owners. Bring your own ROMs."},
+};
+static const int kCreditCount = (int)(sizeof kCredits / sizeof kCredits[0]);
+static const int kCreditRows = 16;
+static const float kCreditW = 400;   // the text's width inside the panel
+struct CreditRow { char kind; std::string txt; };
+static std::vector<CreditRow> g_credRows;   // the lines wrapped once, on first use
+static void BuildCredits() {
+    g_credRows.clear();
+    for (int i = 0; i < kCreditCount; i++) {
+        const CreditLine &l = kCredits[i];
+        if (l.kind != 't') { g_credRows.push_back({l.kind, l.txt}); continue; }
+        std::string line, word;
+        const std::string all = l.txt;
+        for (size_t k = 0; k <= all.size(); k++) {
+            if (k == all.size() || all[k] == ' ') {
+                if (!word.empty()) {
+                    const std::string tryLine = line.empty() ? word : line + " " + word;
+                    if (!line.empty() && TextW(tryLine.c_str(), 10) > kCreditW) { g_credRows.push_back({'t', line}); line = word; }
+                    else line = tryLine;
+                    word.clear();
+                }
+            } else word += all[k];
+        }
+        if (!line.empty()) g_credRows.push_back({'t', line});
+    }
+}
+static void DrawCredits() {
+    const CabTheme &th = T();
+    if (g_credRows.empty()) BuildCredits();
+    const int n = (int)g_credRows.size();
+    Dim(th.light ? 0x0f141cd0 : 0x000000d8);
+    Panel(90, 70, 460, 340, th.panel, Mix(th.panel, th.shell, 128), th.panelB, 8);
+    Text(106, 82, 16, th.ink, "CREDITS");
+    TextR(534, 84, 10, th.muted, "PAGE 2 OF 2");
+    if (g_credTop > n - kCreditRows) g_credTop = n - kCreditRows;
+    if (g_credTop < 0) g_credTop = 0;
+    for (int r = 0; r < kCreditRows && g_credTop + r < n; r++) {
+        const CreditRow &l = g_credRows[g_credTop + r];
+        const float y = 112 + r * 16.5f;
+        if (l.kind == 'h') Text(106, y, 12, th.act, l.txt.c_str());
+        else if (l.kind == 't') Text(118, y + 1, 10, th.ink, l.txt.c_str());
+    }
+    if (g_credTop > 0) TextR(534, 112, 12, th.muted, "^");
+    if (g_credTop + kCreditRows < n) TextR(534, 366, 12, th.muted, "v");
+    Text(106, 386, 10, th.muted, H("UP/DOWN: SCROLL    L / R / {b}: BACK TO SETTINGS"));
+}
+
 static int g_vidSel;
 static void DrawTest(int gi) {
+    if (g_testPage) { DrawCredits(); return; }
     const CabTheme &th = T();
     Dim(th.light ? 0x0f141cd0 : 0x000000d8);
     Panel(90, 70, 460, 340, th.panel, Mix(th.panel, th.shell, 128), th.panelB, 8);
     Text(106, 82, 16, th.ink, "SETTINGS");
     Text(106, 104, 10, th.muted, "SAVED TO sd:/cps2");
-    static const char *items[8] = {"VIDEO", "GAME SETTINGS", "SCREEN (THIS GAME)", "ARCADE MENU (THIS GAME)", "CONTROLLER ORDER", "CABINET PALETTE", "UI SOUNDS", "SAVE & EXIT"};
-    const char *vals[8] = {g_video == 0 ? "480i" : g_video == 1 ? "240p CRT" : "480p", "EDIT...", kRotNames[g_rot], "OPEN...", "SET UP...", th.name, g_sfx ? "ON" : "OFF", ""};
-    for (int i = 0; i < 8; i++) {
-        const float y = 116 + i * 29;
+    static const char *items[9] = {"VIDEO", "GAME SETTINGS", "SCREEN (THIS GAME)", "ARCADE MENU (THIS GAME)", "CONTROLLER ORDER", "CABINET PALETTE", "UI SOUNDS", "MENU MUSIC", "SAVE & EXIT"};
+    const char *vals[9] = {g_video == 0 ? "480i" : g_video == 1 ? "240p CRT" : "480p", "EDIT...", kRotNames[g_rot], "OPEN...", "SET UP...", th.name, g_sfx ? "ON" : "OFF", g_music ? "ON" : "OFF", ""};
+    for (int i = 0; i < 9; i++) {
+        const float y = 114 + i * 26;
         const bool on = i == g_testSel;
-        Panel(106, y, 428, 26, on ? th.act : th.row, on ? Mix(th.act, 0x000000ff, 28) : th.sub, on ? th.act : th.subB, 5);
+        Panel(106, y, 428, 23, on ? th.act : th.row, on ? Mix(th.act, 0x000000ff, 28) : th.sub, on ? th.act : th.subB, 5);
         char b[48];
         snprintf(b, sizeof b, "%d. %s", i + 1, items[i]);
-        Text(118, y + 6, 13, on ? th.actText : th.ink, b);
-        if (i < 7) {
-            if (on && (i == 2 || i == 5 || i == 6)) Text(346, y + 9, 13, th.actSub, "<");
-            TextC(450, y + 9, 13, on ? th.actText : th.act, vals[i]);
-            if (on && (i == 2 || i == 5 || i == 6)) Text(536, y + 9, 13, th.actSub, ">");
+        Text(118, y + 5, 13, on ? th.actText : th.ink, b);
+        if (i < 8) {
+            if (on && (i == 2 || i == 5 || i == 6 || i == 7)) Text(346, y + 7, 13, th.actSub, "<");
+            TextC(450, y + 7, 13, on ? th.actText : th.act, vals[i]);
+            if (on && (i == 2 || i == 5 || i == 6 || i == 7)) Text(536, y + 7, 13, th.actSub, ">");
         }
     }
     char b[96];
-    snprintf(b, sizeof b, "OPTIONS FOR: %s", kGames[gi].name);
+    snprintf(b, sizeof b, "OPTIONS FOR: %s", gi >= 0 ? kGames[gi].name : "NO GAME SELECTED");
     Text(106, 354, 10, th.muted, Fit(b, 10, 420).c_str());
     Text(106, 398, 9, th.muted, g_usbInfo);
+    Text(106, 370, 10, th.muted, "R OR +: CREDITS (PAGE 2 OF 2)");
     Text(106, 386, 10, th.muted, H("UP/DOWN: ITEM    LEFT/RIGHT: CHANGE    {a}: SELECT    {b}: BACK"));
 }
 static void DrawVideo() {
@@ -1902,13 +2141,21 @@ static void EndFrame() {
     g_frame++;
 }
 
-static void Loading(const char *name) {
+static void Loading(const char *name, bool again = true) {
     const CabTheme &th = T();
     DrawBackground();
     TextC(320, 200, 26, th.ink, "LOADING");
     TextC(320, 240, 16, th.act, Fit(name, 16, 560).c_str());
     EndFrame();
-    EndFrame();
+    // a second EndFrame without redrawing copies the cleared picture, so a loop that calls this again and again draws once per frame instead
+    if (again) EndFrame();
+}
+
+// the disc drive's blue slot light, lit while the launcher is up: bit 5 of the console's GPIO output register (0xCD0000C0), the way WiiBrew's
+// libwiilight does it. Delete this and its calls (SlotLed) to take it out.
+static void SlotLed(bool on) {
+    volatile u32 *gpio = (volatile u32 *)0xCD0000C0;
+    if (on) *gpio |= 0x20; else *gpio &= ~0x20u;
 }
 
 static void Stage(u32 color) {
@@ -1945,10 +2192,13 @@ int main() {
     int iosRet = 0;
     if (iosWas != 58 && Ios58Present()) iosRet = IOS_ReloadIOS(58);
     else if (iosWas != 58) iosRet = -999; // (IOS 58 is not installed: stay on the current IOS, USB pads may not work)
-    Stage(COLOR_RED);
+    Stage(COLOR_BLACK);
     fatInitDefault();
     InitHome();
-    Stage(COLOR_YELLOW);
+    astropad::g_keepUsb = strcmp(g_dev, "usb:") == 0;
+    g_hoLog = Log;
+    g_hoUsbDown = astropad::UsbDown;
+    Stage(COLOR_BLACK);
     mkdir(HP(""), 0777);
     Log("---- launcher start (build " __DATE__ " " __TIME__ ")");
     { char ib[96]; snprintf(ib, sizeof ib, "ios: started on %d, reload 58 -> %d, now %d", iosWas, iosRet, (int)IOS_GetVersion()); Log(ib); }
@@ -1956,13 +2206,33 @@ int main() {
     PAD_Init();
     WPAD_Init();
     Log("pads ok");
+    // cps2/handoff.cfg: reload=0/1 (IOS reloaded before a game starts), deinit=0/1 (USB shut down once the game file is in memory)
+    if (FILE *hf = fopen(HP("/handoff.cfg"), "r")) {
+        char ln[64];
+        while (fgets(ln, sizeof ln, hf)) {
+            int v;
+            if (sscanf(ln, "reload=%d", &v) == 1) g_hoReload = v;
+            if (sscanf(ln, "deinit=%d", &v) == 1) g_hoDeinit = v;
+        }
+        fclose(hf);
+    }
     GxInit();
     Log("gx ok");
-    Stage(COLOR_BLUE);
+    g_hoXfbBytes = (u32)g_rmode->fbWidth * g_rmode->xfbHeight * 2;
+    Stage(COLOR_BLACK);
     mkdir(HP(""), 0777);
     mkdir(HP("/games"), 0777);
     mkdir(HP("/art"), 0777);
     ReadCfg();
+    Loading("ASTRO ARCADE"); // (the splash: the same screen as when a game starts, shown while the rest is set up)
+    MusicPreload(); // (the menu music is read into memory here, while the splash is up)
+    // The network comes up here too, on the splash, and not a second into browsing the list (where its start stalled the card and
+    // USB reads for a moment): started now, waited for up to five seconds, the Wi-Fi glyph and the log taking it from NetPoll as before
+    g_netTries = 1;
+    g_netAt = g_frame;
+    g_net = net_init_async(nullptr, nullptr) == 0 ? 1 : 3;
+    if (g_net == 3) net_deinit();
+    for (int w = 0; g_net == 1 && w < 150 && net_get_status() == -EBUSY; w++) Loading("ASTRO ARCADE", false);
     if (IOS_GetVersion() == 58) astropad::Start(); // (the USB pad code needs IOS 58's USB 2.0 driver: on other IOSes, a Wii Mini, it is left alone)
     { char b[96]; snprintf(b, sizeof b, "astro pad: %s", astropad::g_status); Log(b); }
     { char b[200]; snprintf(b, sizeof b, "pad endpoints: %s -> using %02X/%d reports %d", astropad::g_epInfo, astropad::g_ep, astropad::g_epSize, (int)astropad::g_reports); Log(b); }
@@ -1975,6 +2245,8 @@ int main() {
     Log("cfg ok");
     Rebuild(g_last);
     Log("list ok");
+    SlotLed(true);
+    atexit([] { NetStop(); SlotLed(false); }); // (leaving for the Homebrew Channel: the network is shut down first)
     AudioUp();
     MusicStart();
     int overlay = 0; // 0 none, 1 moves, 2 test
@@ -1998,7 +2270,7 @@ int main() {
         if (overlay == 0 && (p & kTest)) Sfx(7);
         else if (overlay == 0 && gi >= 0 && (p & kY) && g_device != 2) Sfx(9);
         else if (overlay == 0 && gi >= 0 && (p & (kA | kStartB))) Sfx(g_inst[gi] ? 8 : 4);
-        else if (overlay == 2 && !g_dipEdit && ((p & (kB | kTest)) || ((p & kA) && g_testSel == 7))) Sfx(6);
+        else if (overlay == 2 && !g_dipEdit && ((p & (kB | kTest)) || ((p & kA) && g_testSel == 8))) Sfx(6);
         else if (p & (kUp | kDown | kLeft | kRight)) Sfx(0);
         else if (p & (kL | kR)) Sfx(3);
         else if (p & kA) Sfx(1);
@@ -2026,13 +2298,14 @@ int main() {
             if (gi >= 0 && (p & kY) && g_device != 2) {
                 g_fav[gi] = !g_fav[gi];
                 WriteFav(-1);
-                if (g_tab == 5) Rebuild();
+                if (g_tab == 7) Rebuild();
             }
             if (gi >= 0 && (p & kX)) overlay = 1;
             if (p & kTest) {
                 overlay = 2;
                 ScanUsb();
                 g_testSel = 0;
+                g_testPage = 0;
                 if (gi >= 0) LoadRot(kGames[gi]);
                 g_dipEdit = false;
             }
@@ -2050,7 +2323,10 @@ int main() {
                     Log(path);
                     MusicStop();
                     AudioDown();
+                    NetStop();
+                    SlotLed(false);
                     astropad::Stop(); // (let the pad go before the game starts: a read left waiting would write into the game)
+                    g_hoXfb = VIDEO_GetCurrentFramebuffer();
                     const char *err = BootDol(path, ArenaAlloc);
                     AudioUp();
                     if (IOS_GetVersion() == 58) astropad::Start(); // (the game did not start: the pad again)
@@ -2087,14 +2363,20 @@ int main() {
             }
         } else if (overlay == 1) {
             if (p & (kB | kX | kA)) overlay = 0;
+        } else if (overlay == 2 && !g_dipEdit && g_testPage) {
+            if (p & kDown) g_credTop++;
+            if (p & kUp) g_credTop--;
+            if (p & (kB | kA | kTest | kL | kR)) g_testPage = 0;
         } else if (overlay == 2 && !g_dipEdit) {
-            if (p & kDown) g_testSel = (g_testSel + 1) % 8;
-            if (p & kUp) g_testSel = (g_testSel + 7) % 8;
+            if (p & kR) { g_testPage = 1; g_credTop = 0; }
+            if (p & kDown) g_testSel = (g_testSel + 1) % 9;
+            if (p & kUp) g_testSel = (g_testSel + 8) % 9;
             const int d = ((p & kRight) ? 1 : 0) - ((p & kLeft) ? 1 : 0);
             if (d) {
                 if (g_testSel == 2) g_rot = (g_rot + 3 + d) % 3;
                 if (g_testSel == 5) { g_theme = (g_theme + kNumThemes + d) % kNumThemes; WriteFav(g_last); }
                 if (g_testSel == 6) { g_sfx = !g_sfx; WriteFav(g_last); }
+                if (g_testSel == 7) { g_music = !g_music; g_mplay = g_music; WriteFav(g_last); }
             }
             if (p & kA) {
                 if (g_testSel == 0) {
@@ -2123,7 +2405,10 @@ int main() {
                         Loading(kGames[gi].name);
                         MusicStop();
                         AudioDown();
-                        astropad::Stop(); // (let the pad go before the game starts: a read left waiting would write into the game)
+                        NetStop();
+                        SlotLed(false);
+                    astropad::Stop(); // (let the pad go before the game starts: a read left waiting would write into the game)
+                        g_hoXfb = VIDEO_GetCurrentFramebuffer();
                         const char *err = BootDol(path, ArenaAlloc);
                         AudioUp();
                         if (IOS_GetVersion() == 58) astropad::Start(); // (the game did not start: the pad again)
@@ -2145,6 +2430,10 @@ int main() {
                     g_sfx = !g_sfx;
                     WriteFav(g_last);
                 } else if (g_testSel == 7) {
+                    g_music = !g_music;
+                    g_mplay = g_music;
+                    WriteFav(g_last);
+                } else if (g_testSel == 8) {
                     if (gi >= 0) SaveRot(kGames[gi]);
                     WriteCfg();
                     overlay = 0;
@@ -2223,9 +2512,9 @@ int main() {
             DrawAssign();
             if (overlay == 4) DrawPadTest();
         }
-        if (overlay == 2 && gi >= 0) {
+        if (overlay == 2) { // (also with no game chosen, on a tab with none: the menu is open either way)
             DrawTest(gi);
-            if (g_dipEdit) DrawDip(gi);
+            if (g_dipEdit && gi >= 0) DrawDip(gi);
         }
         if (overlay == 6 && gi >= 0) {
             DrawTest(gi);
